@@ -538,6 +538,7 @@ static void qrScannerTask(void *pvParameters)
         lopqrOnQrDecoded((const char *)data->payload, (size_t)data->payload_len);
       }
     }
+    lopqrFinishFrame();
     int64_t t6 = esp_timer_get_time();
 
     profCamUs += (uint64_t)(t1 - t0);
@@ -586,7 +587,6 @@ void setup()
   flashChanCfg.speed_mode = LEDC_LOW_SPEED_MODE;
   flashChanCfg.channel = FLASH_LEDC_CHANNEL;
   flashChanCfg.timer_sel = FLASH_LEDC_TIMER;
-  flashChanCfg.intr_type = LEDC_INTR_DISABLE;
   flashChanCfg.gpio_num = FLASH_LED_GPIO;
   flashChanCfg.duty = 0;
   flashChanCfg.hpoint = 0;
@@ -596,7 +596,6 @@ void setup()
   statusChanCfg.speed_mode = LEDC_LOW_SPEED_MODE;
   statusChanCfg.channel = STATUS_LEDC_CHANNEL;
   statusChanCfg.timer_sel = FLASH_LEDC_TIMER;
-  statusChanCfg.intr_type = LEDC_INTR_DISABLE;
   statusChanCfg.gpio_num = STATUS_LED_GPIO;
   statusChanCfg.duty = 0;
   statusChanCfg.hpoint = 0;
@@ -627,7 +626,11 @@ void setup()
       delay(1000);
   }
 
-  lopqrInit(lopqrLogBridge, lopqrStatusBridge, triggerQrLedFlash, applyDeviceCameraCfg);
+  if (!lopqrInit(lopqrLogBridge, lopqrStatusBridge, triggerQrLedFlash, applyDeviceCameraCfg))
+  {
+    sendLog("Storage or queue initialization failed. Scanning disabled.");
+    return;
+  }
   applyDeviceCameraCfg(lopqrGetFlashDuty(), lopqrGetVflip(), lopqrGetHmirror());
   lopqrStartTask();
   sendLog("LopQR Camera Ready (QVGA %dx%d) | Type HELP for commands", QR_WIDTH, QR_HEIGHT);

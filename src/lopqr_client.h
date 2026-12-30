@@ -57,6 +57,9 @@ bool lopqrIsSetupMode();
  */
 void lopqrOnQrDecoded(const char *rawText, size_t rawLen);
 
+// Called once after all decoded QRs in a valid frame, including empty frames.
+void lopqrFinishFrame();
+
 /**
  * Persist Wi-Fi credentials to NVS (never logged) and trigger reconnect.
  */
@@ -68,14 +71,14 @@ void lopqrSetWifi(const char *ssid, const char *pass);
 void lopqrSetAllowedOrigin(const char *origin);
 
 /**
- * Clear provisioned room/token from NVS while keeping Wi-Fi credentials intact.
+ * Clear the token while retaining Wi-Fi and the room identity for pending scans.
  */
 void lopqrClearProvisioning();
 
 /**
  * Clear quarantined events in /review.jsonl and trigger a telemetry sync.
  */
-void lopqrClearReviewQueue();
+bool lopqrClearReviewQueue();
 
 /**
  * Print quarantined events in /review.jsonl to the serial diagnostic log.

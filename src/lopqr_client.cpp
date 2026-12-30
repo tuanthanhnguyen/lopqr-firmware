@@ -1,4 +1,7 @@
 #include "lopqr_client.h"
+#include "scan_pipeline.h"
+#include "queue_file.h"
+#include "esp_partition.h"
 
 #include <Arduino.h>
 #include <LittleFS.h>
@@ -31,18 +34,14 @@ namespace
   constexpr const char *DEFAULT_ALLOWED_ORIGIN = "https://lopqr-server.onrender.com";
   constexpr const char *REQUIRED_API_PATH = "/api/v1/device";
   constexpr const char *NVS_NAMESPACE = "lopqr";
-  constexpr const char *QUEUE_PATH = "/queue.jsonl";
-  constexpr const char *QUEUE_TMP_PATH = "/queue.tmp";
-  constexpr const char *REVIEW_PATH = "/review.jsonl";
+  constexpr const char *QUEUE_PATH = "/littlefs/queue.jsonl";
+  constexpr const char *QUEUE_TMP_PATH = "/littlefs/queue.tmp";
+  constexpr const char *REVIEW_PATH = "/littlefs/review.jsonl";
 
   constexpr uint32_t SETUP_TIMEOUT_MS = 120000;
   constexpr uint32_t SESSION_POLL_INTERVAL_MS = 5000;
   constexpr uint32_t WIFI_RETRY_INTERVAL_MS = 10000;
   constexpr uint32_t DUPLICATE_DEBOUNCE_MS = 3000;
-  // Long per-student dedup window: a student's QR held in front of the camera (or re-shown) is recorded once;
-  // the server is idempotent per session so re-recording within 10 min adds no information.
-  constexpr uint32_t STUDENT_DEDUP_WINDOW_MS = 600000;
-  constexpr size_t RECENT_SCAN_SLOTS = 256; // > ~200 students per classroom; 256*16B = 4 KB RAM
   constexpr size_t CAPTURE_QUEUE_DEPTH = 32;
   constexpr uint32_t MAX_QUEUE_ITEMS = 500;
   constexpr uint32_t MAX_REVIEW_ITEMS = 200;
@@ -66,16 +65,6 @@ namespace
     int8_t hmirror;
     uint32_t debounceMs;
     int64_t lastReviewClearMs;
-  };
-
-  struct SessionInfo
-  {
-    bool hasSession;
-    char id[65];
-    char courseCode[33];
-    char state[17];
-    int64_t opensAtMs;
-    int64_t lateAtMs;
   };
 
   struct ScanEvent
@@ -105,12 +94,6 @@ namespace
     int8_t hmirror;
     bool hasDebounce;
     uint32_t debounceMs;
-  };
-
-  struct RecentScanEntry
-  {
-    uint64_t hash; // 64-bit FNV-1a of MSSV (0 = empty slot)
-    uint32_t tickMs;
   };
 
   struct HttpResponseBuffer
@@ -151,9 +134,6 @@ namespace
   static TaskHandle_t gNetTaskHandle = nullptr;
 
   static ProvisionConfig gCfg = {};
-  static SessionInfo gSession = {};
-  static int64_t gMaxDelayMs = 86400000LL;
-
   static bool gProvisioned = false;
   static bool gTokenInvalid = false;
   static bool gClockSynced = false;
@@ -161,7 +141,6 @@ namespace
   static bool gSntpSynced = false;
   static bool gSetupMode = false;
   static bool gSetupAuto = false;
-  static bool gSetupRequireSameRoom = false;
   static bool gSetupInProgress = false;
   static uint32_t gSetupEnteredMs = 0;
 
@@ -177,7 +156,6 @@ namespace
   static uint32_t gReviewCount = 0;
   static uint32_t gRetryAttempt = 0;
   static uint32_t gNextRetryAtMs = 0;
-  static uint8_t gClockAheadRetries = 0;
   static volatile uint8_t gLedState = LOPQR_LED_SETUP;
 
   static void refreshLedState(bool wifiConnected)
@@ -233,7 +211,7 @@ namespace
     gLedState = (uint8_t)next;
   }
 
-  static RecentScanEntry gRecentScans[RECENT_SCAN_SLOTS] = {};
+  static PresentationFilter presentations;
 
   static void emitLog(const char *fmt, ...)
   {
@@ -735,103 +713,40 @@ namespace
     return valid;
   }
 
-  static uint64_t hashMssv(const char *mssv)
+  static bool mountQueueStorage()
   {
-    uint64_t h = 1469598103934665603ULL;
-    for (; *mssv; mssv++)
+    if (LittleFS.begin(false)) return true;
+    // Only format factory-erased storage, never a failed mount with data.
+    const auto *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "spiffs");
+    if (!part) return false;
+    uint8_t block[512];
+    for (size_t pos = 0; pos < part->size; pos += sizeof(block))
     {
-      h ^= (uint8_t)*mssv;
-      h *= 1099511628211ULL;
+      if (esp_partition_read(part, pos, block, sizeof(block)) != ESP_OK) return false;
+      for (uint8_t byte : block)
+        if (byte != 0xff) return false;
     }
-    return h ? h : 1;
-  }
-
-  // Caller holds gStateMutex. True if this student was already accepted within the dedup window
-  // (at least the configured cooldown, at most STUDENT_DEDUP_WINDOW_MS).
-  static bool isDuplicateRecentScan(const char *mssv, uint32_t nowMs)
-  {
-    uint32_t cooldown = (gCfg.debounceMs >= 500) ? gCfg.debounceMs : DUPLICATE_DEBOUNCE_MS;
-    uint32_t window = (cooldown > STUDENT_DEDUP_WINDOW_MS) ? cooldown : STUDENT_DEDUP_WINDOW_MS;
-    uint64_t h = hashMssv(mssv);
-    for (size_t i = 0; i < RECENT_SCAN_SLOTS; i++)
-    {
-      if (gRecentScans[i].hash == h && (uint32_t)(nowMs - gRecentScans[i].tickMs) < window)
-        return true;
-    }
-    return false;
-  }
-
-  // Caller holds gStateMutex. Reuses the student's slot, else an empty/expired slot, else evicts the oldest.
-  static void recordRecentScan(const char *mssv, uint32_t nowMs)
-  {
-    uint64_t h = hashMssv(mssv);
-    size_t pick = 0;
-    uint32_t bestAge = 0;
-    for (size_t i = 0; i < RECENT_SCAN_SLOTS; i++)
-    {
-      if (gRecentScans[i].hash == h)
-      {
-        pick = i;
-        break;
-      }
-      uint32_t age = gRecentScans[i].hash == 0 ? 0xFFFFFFFFu : (uint32_t)(nowMs - gRecentScans[i].tickMs);
-      if (age >= bestAge)
-      {
-        bestAge = age;
-        pick = i;
-      }
-    }
-    gRecentScans[pick].hash = h;
-    gRecentScans[pick].tickMs = nowMs;
-  }
-
-  // Caller holds gStateMutex. Allows an immediate retry when the scan could not be queued/persisted.
-  static void forgetRecentScan(const char *mssv)
-  {
-    uint64_t h = hashMssv(mssv);
-    for (size_t i = 0; i < RECENT_SCAN_SLOTS; i++)
-      if (gRecentScans[i].hash == h)
-        gRecentScans[i].hash = 0;
-  }
-
-  static uint32_t countFileLinesLocked(const char *path)
-  {
-    if (!LittleFS.exists(path))
-      return 0;
-    File f = LittleFS.open(path, "r");
-    if (!f)
-      return 0;
-    uint32_t count = 0;
-    while (f.available())
-    {
-      String line = f.readStringUntil('\n');
-      line.trim();
-      if (line.length() > 0)
-        count++;
-    }
-    f.close();
-    return count;
+    return LittleFS.begin(true);
   }
 
   static bool appendJsonLineLocked(const char *path, const char *line)
   {
-    File f = LittleFS.open(path, "a");
-    if (!f)
-      return false;
-    size_t len = strlen(line);
-    size_t w1 = f.write((const uint8_t *)line, len);
-    size_t w2 = f.write((const uint8_t *)"\n", 1);
-    f.flush();
-    f.close();
-    return (w1 == len && w2 == 1);
+    FILE *f = fopen(path, "a");
+    if (!f) return false;
+    bool ok = fprintf(f, "%s\n", line) == (int)strlen(line) + 1;
+    return fclose(f) == 0 && ok;
+  }
+
+  static int formatScan(char *out, size_t capacity, const ScanEvent &ev)
+  {
+    return snprintf(out, capacity, "{\"event_id\":\"%s\",\"mssv\":\"%s\",\"scanned_at_ms\":%lld}",
+                    ev.eventId, ev.mssv, (long long)ev.scannedAtMs);
   }
 
   static bool persistScanToQueue(const ScanEvent &ev)
   {
     char line[256];
-    int n = snprintf(line, sizeof(line),
-                     "{\"event_id\":\"%s\",\"mssv\":\"%s\",\"scanned_at_ms\":%lld}",
-                     ev.eventId, ev.mssv, (long long)ev.scannedAtMs);
+    int n = formatScan(line, sizeof(line), ev);
     if (n <= 0 || n >= (int)sizeof(line))
       return false;
 
@@ -856,7 +771,7 @@ namespace
       return;
     }
     xSemaphoreTake(gFsMutex, portMAX_DELAY);
-    queuedOut = gQueuedCount;
+    queuedOut = gQueuedCount + uxQueueMessagesWaiting(gCaptureQueue);
     reviewOut = gReviewCount;
     xSemaphoreGive(gFsMutex);
   }
@@ -886,67 +801,10 @@ namespace
 
   static bool removeBatchQueueEvents(const bool removeMask[], size_t count)
   {
-    if (count == 0)
-      return true;
-
     xSemaphoreTake(gFsMutex, portMAX_DELAY);
-    if (!LittleFS.exists(QUEUE_PATH))
-    {
-      gQueuedCount = 0;
-      xSemaphoreGive(gFsMutex);
-      return true;
-    }
-
-    File src = LittleFS.open(QUEUE_PATH, "r");
-    if (!src)
-    {
-      xSemaphoreGive(gFsMutex);
-      return false;
-    }
-
-    File dst = LittleFS.open(QUEUE_TMP_PATH, "w");
-    if (!dst)
-    {
-      src.close();
-      xSemaphoreGive(gFsMutex);
-      return false;
-    }
-
-    size_t idx = 0;
-    uint32_t remaining = 0;
-    while (src.available())
-    {
-      String line = src.readStringUntil('\n');
-      line.trim();
-      if (line.length() == 0)
-        continue;
-      if (idx < count && removeMask[idx])
-      {
-        idx++;
-        continue;
-      }
-      idx++;
-      dst.print(line);
-      dst.print('\n');
-      remaining++;
-    }
-
-    src.close();
-    dst.flush();
-    dst.close();
-
-    LittleFS.remove(QUEUE_PATH);
-    if (remaining > 0)
-    {
-      LittleFS.rename(QUEUE_TMP_PATH, QUEUE_PATH);
-    }
-    else
-    {
-      LittleFS.remove(QUEUE_TMP_PATH);
-    }
-    gQueuedCount = remaining;
+    bool ok = compactQueue(QUEUE_PATH, QUEUE_TMP_PATH, removeMask, count, gQueuedCount);
     xSemaphoreGive(gFsMutex);
-    return true;
+    return ok;
   }
 
   static size_t peekBatchQueueEvents(ScanEvent out[], size_t maxCount)
@@ -960,46 +818,34 @@ namespace
       bool firstLineCorrupt = false;
 
       xSemaphoreTake(gFsMutex, portMAX_DELAY);
-      if (!LittleFS.exists(QUEUE_PATH))
-      {
-        gQueuedCount = 0;
-        xSemaphoreGive(gFsMutex);
-        return 0;
-      }
-
-      File f = LittleFS.open(QUEUE_PATH, "r");
+      FILE *f = fopen(QUEUE_PATH, "r");
       if (!f)
       {
         xSemaphoreGive(gFsMutex);
         return 0;
       }
 
-      while (f.available() && count < maxCount)
+      char line[256];
+      while (count < maxCount && fgets(line, sizeof(line), f))
       {
-        String line = f.readStringUntil('\n');
-        line.trim();
-        if (line.length() == 0)
-          continue;
-
-        ScanEvent ev = {};
-        if (parseQueueLine(line.c_str(), ev))
+        if (!strchr(line, '\n') && !feof(f)) break;
+        if (!line[strspn(line, " \t\r\n")]) continue;
+        if (!parseQueueLine(line, out[count]))
         {
-          out[count++] = ev;
-        }
-        else
-        {
-          if (count == 0)
-            firstLineCorrupt = true;
+          firstLineCorrupt = count == 0;
           break;
         }
+        ++count;
       }
-      f.close();
+      const bool readFailed = ferror(f);
+      fclose(f);
       xSemaphoreGive(gFsMutex);
 
+      if (readFailed) return 0;
       if (firstLineCorrupt)
       {
         bool dropFirst[1] = {true};
-        removeBatchQueueEvents(dropFirst, 1);
+        if (!removeBatchQueueEvents(dropFirst, 1)) return 0;
         emitLog("Dropped corrupt line from /queue.jsonl");
         continue;
       }
@@ -1007,33 +853,20 @@ namespace
     }
   }
 
-  static bool popOldestQueueEvent()
-  {
-    bool mask[1] = {true};
-    return removeBatchQueueEvents(mask, 1);
-  }
-
-  static void appendReviewEvent(const ScanEvent &ev, int httpStatus, const char *errCode)
+  static bool appendReviewEvent(const ScanEvent &ev, int httpStatus, const char *errCode)
   {
     char line[256];
-    snprintf(line, sizeof(line),
-             "{\"event_id\":\"%s\",\"mssv\":\"%s\",\"scanned_at_ms\":%lld,\"http\":%d,\"code\":\"%s\"}",
+    int n = snprintf(line, sizeof(line),
+             "{\"event_id\":\"%.36s\",\"mssv\":\"%.32s\",\"scanned_at_ms\":%lld,\"http\":%d,\"code\":\"%.40s\"}",
              ev.eventId, ev.mssv, (long long)ev.scannedAtMs,
              httpStatus, errCode ? errCode : "unknown");
+    if (n <= 0 || n >= (int)sizeof(line)) return false;
 
     xSemaphoreTake(gFsMutex, portMAX_DELAY);
-    if (gReviewCount < MAX_REVIEW_ITEMS)
-    {
-      if (appendJsonLineLocked(REVIEW_PATH, line))
-        gReviewCount++;
-    }
+    bool ok = gReviewCount < MAX_REVIEW_ITEMS && appendJsonLineLocked(REVIEW_PATH, line);
+    if (ok) ++gReviewCount;
     xSemaphoreGive(gFsMutex);
-  }
-
-  static void quarantineEvent(const ScanEvent &ev, int httpStatus, const char *errCode)
-  {
-    appendReviewEvent(ev, httpStatus, errCode);
-    popOldestQueueEvent();
+    return ok;
   }
 
   static esp_err_t httpEventHandler(esp_http_client_event_t *evt)
@@ -1241,62 +1074,19 @@ namespace
     if (clrMs <= 0)
       return;
 
-    bool shouldApply = false;
-    xSemaphoreTake(gStateMutex, portMAX_DELAY);
-    if (clrMs > gCfg.lastReviewClearMs)
-    {
-      gCfg.lastReviewClearMs = clrMs;
-      shouldApply = true;
-    }
-    xSemaphoreGive(gStateMutex);
-    if (!shouldApply)
-      return;
-
+    if (clrMs <= gCfg.lastReviewClearMs || !lopqrClearReviewQueue()) return;
+    gCfg.lastReviewClearMs = clrMs;
     Preferences prefs;
     if (prefs.begin(NVS_NAMESPACE, false))
     {
       prefs.putLong64("rev_clr_ms", clrMs);
       prefs.end();
     }
-
-    uint32_t qCount = 0;
-    uint32_t revCount = 0;
-    getQueueTelemetryCounts(qCount, revCount);
-    if (revCount > 0)
-    {
-      lopqrClearReviewQueue();
-      emitLog("Review queue cleared remotely by dashboard");
-    }
   }
 
-  static bool applySessionJson(const char *body, const char *expectedRoomId, char roomLabelOut[65])
+  static void applyServerClock(cJSON *root)
   {
-    cJSON *root = cJSON_Parse(body);
-    if (!root)
-      return false;
-
-    cJSON *roomObj = cJSON_GetObjectItemCaseSensitive(root, "room");
-    cJSON *roomIdItem = roomObj ? cJSON_GetObjectItemCaseSensitive(roomObj, "id") : nullptr;
-    cJSON *roomLabelItem = roomObj ? cJSON_GetObjectItemCaseSensitive(roomObj, "label") : nullptr;
     cJSON *srvTimeItem = cJSON_GetObjectItemCaseSensitive(root, "server_time_ms");
-    cJSON *maxDelayItem = cJSON_GetObjectItemCaseSensitive(root, "max_delay_ms");
-    cJSON *sessItem = cJSON_GetObjectItemCaseSensitive(root, "session");
-
-    if (!cJSON_IsString(roomIdItem) || !roomIdItem->valuestring ||
-        strcmp(roomIdItem->valuestring, expectedRoomId) != 0)
-    {
-      cJSON_Delete(root);
-      return false;
-    }
-
-    if (roomLabelOut)
-    {
-      if (cJSON_IsString(roomLabelItem) && roomLabelItem->valuestring)
-        strlcpy(roomLabelOut, roomLabelItem->valuestring, 65);
-      else
-        roomLabelOut[0] = '\0';
-    }
-
     if (cJSON_IsNumber(srvTimeItem))
     {
       int64_t srvMs = (int64_t)llround(srvTimeItem->valuedouble);
@@ -1313,37 +1103,34 @@ namespace
         xSemaphoreGive(gStateMutex);
       }
     }
+  }
 
-    SessionInfo nextSess = {};
-    if (cJSON_IsObject(sessItem))
+  static bool applySessionJson(const char *body, const char *expectedRoomId, char roomLabelOut[65])
+  {
+    cJSON *root = cJSON_Parse(body);
+    if (!root)
+      return false;
+
+    cJSON *roomObj = cJSON_GetObjectItemCaseSensitive(root, "room");
+    cJSON *roomIdItem = roomObj ? cJSON_GetObjectItemCaseSensitive(roomObj, "id") : nullptr;
+    cJSON *roomLabelItem = roomObj ? cJSON_GetObjectItemCaseSensitive(roomObj, "label") : nullptr;
+    if (!cJSON_IsString(roomIdItem) || !roomIdItem->valuestring ||
+        strcmp(roomIdItem->valuestring, expectedRoomId) != 0)
     {
-      cJSON *sid = cJSON_GetObjectItemCaseSensitive(sessItem, "id");
-      cJSON *cc = cJSON_GetObjectItemCaseSensitive(sessItem, "course_code");
-      cJSON *st = cJSON_GetObjectItemCaseSensitive(sessItem, "state");
-      cJSON *op = cJSON_GetObjectItemCaseSensitive(sessItem, "opens_at_ms");
-      cJSON *lt = cJSON_GetObjectItemCaseSensitive(sessItem, "late_at_ms");
-      if (cJSON_IsString(sid) && sid->valuestring && sid->valuestring[0] != '\0')
-      {
-        nextSess.hasSession = true;
-        strlcpy(nextSess.id, sid->valuestring, sizeof(nextSess.id));
-        if (cJSON_IsString(cc) && cc->valuestring)
-          strlcpy(nextSess.courseCode, cc->valuestring, sizeof(nextSess.courseCode));
-        if (cJSON_IsString(st) && st->valuestring)
-          strlcpy(nextSess.state, st->valuestring, sizeof(nextSess.state));
-        if (cJSON_IsNumber(op))
-          nextSess.opensAtMs = (int64_t)llround(op->valuedouble);
-        if (cJSON_IsNumber(lt))
-          nextSess.lateAtMs = (int64_t)llround(lt->valuedouble);
-      }
+      cJSON_Delete(root);
+      return false;
     }
 
-    int64_t nextMaxDelay = gMaxDelayMs;
-    if (cJSON_IsNumber(maxDelayItem))
-      nextMaxDelay = (int64_t)llround(maxDelayItem->valuedouble);
+    if (roomLabelOut)
+    {
+      if (cJSON_IsString(roomLabelItem) && roomLabelItem->valuestring)
+        strlcpy(roomLabelOut, roomLabelItem->valuestring, 65);
+      else
+        roomLabelOut[0] = '\0';
+    }
 
+    applyServerClock(root);
     xSemaphoreTake(gStateMutex, portMAX_DELAY);
-    gSession = nextSess;
-    gMaxDelayMs = nextMaxDelay;
     if (roomLabelOut && roomLabelOut[0] != '\0')
       strlcpy(gCfg.roomLabel, roomLabelOut, sizeof(gCfg.roomLabel));
     xSemaphoreGive(gStateMutex);
@@ -1353,23 +1140,24 @@ namespace
     return true;
   }
 
-  static void saveProvisionToNvs(const ProvisionConfig &cfg)
+  static bool saveProvisionToNvs(const ProvisionConfig &cfg)
   {
     Preferences prefs;
     if (!prefs.begin(NVS_NAMESPACE, false))
-      return;
+      return false;
     prefs.putString("wifi_ssid", cfg.wifiSsid);
     prefs.putString("wifi_pass", cfg.wifiPass);
-    prefs.putString("base_url", cfg.baseUrl);
-    prefs.putString("room_id", cfg.roomId);
+    bool stored = prefs.putString("base_url", cfg.baseUrl) &&
+                  prefs.putString("room_id", cfg.roomId) &&
+                  prefs.putString("token", cfg.token);
     prefs.putString("room_label", cfg.roomLabel);
-    prefs.putString("token", cfg.token);
     prefs.putString("ntp", cfg.ntpServer);
     prefs.putUChar("flash", cfg.flashDuty);
     prefs.putChar("vflip", cfg.vflip);
     prefs.putChar("hmirror", cfg.hmirror);
     prefs.putUInt("cd_ms", cfg.debounceMs);
     prefs.end();
+    return stored;
   }
 
   static void startSntpSync(const char *customNtp)
@@ -1390,16 +1178,11 @@ namespace
     uint32_t baseMs = 1000U << (attempt < 6 ? attempt : 6);
     if (baseMs > 60000U)
       baseMs = 60000U;
-    if (retryAfterSec > 0)
-    {
-      uint32_t raMs = (uint32_t)min(retryAfterSec, 120) * 1000U;
-      if (raMs > baseMs)
-        baseMs = raMs;
-    }
+    uint32_t minimum = retryAfterSec > 0 ? (uint32_t)min(retryAfterSec, 120) * 1000U : 500U;
     int32_t quarter = (int32_t)(baseMs / 4U);
     int32_t jitter = (quarter > 0) ? (int32_t)(esp_random() % (uint32_t)(quarter * 2 + 1)) - quarter : 0;
     int32_t total = (int32_t)baseMs + jitter;
-    return (total > 500) ? (uint32_t)total : 500U;
+    return max(minimum, (uint32_t)total);
   }
 
   static void handlePendingProvision(bool &wasConnected, uint32_t &lastWifiAttemptMs)
@@ -1418,7 +1201,16 @@ namespace
     gHasPendingSetup = false;
     gSetupInProgress = true;
     prevWifiConfigured = gWifiConfigured;
-    requireSameRoom = gSetupRequireSameRoom;
+    // Core 0 is the sole pending-file writer. A setup QR stops new captures.
+    requireSameRoom = gQueuedCount > 0 || uxQueueMessagesWaiting(gCaptureQueue) > 0;
+    if (!queueAllowsSetup(requireSameRoom, gCfg.baseUrl, gCfg.roomId, cand.baseUrl,
+                          cand.isClaimCode ? "" : cand.roomId))
+    {
+      gSetupInProgress = false;
+      xSemaphoreGive(gStateMutex);
+      emitStatus("PENDING SCANS REQUIRE ORIGINAL ROOM AND SERVER");
+      return;
+    }
     strlcpy(currentRoomId, gCfg.roomId, sizeof(currentRoomId));
     xSemaphoreGive(gStateMutex);
     refreshLedState(WiFi.status() == WL_CONNECTED);
@@ -1674,18 +1466,25 @@ namespace
     strlcpy(gCfg.roomId, cand.roomId, sizeof(gCfg.roomId));
     strlcpy(gCfg.roomLabel, roomLabel, sizeof(gCfg.roomLabel));
     strlcpy(gCfg.token, cand.token, sizeof(gCfg.token));
+    // Persist ownership before admitting any captures for this room.
+    if (!saveProvisionToNvs(gCfg))
+    {
+      gProvisioned = false;
+      gSetupInProgress = false;
+      xSemaphoreGive(gStateMutex);
+      emitStatus("PROVISION STORAGE FAILED");
+      return;
+    }
     gProvisioned = true;
     gTokenInvalid = false;
     gSetupMode = false;
     gSetupAuto = false;
-    gSetupRequireSameRoom = false;
     gSetupInProgress = false;
     gRetryAttempt = 0;
     gNextRetryAtMs = 0;
     ProvisionConfig copy = gCfg;
     xSemaphoreGive(gStateMutex);
 
-    saveProvisionToNvs(copy);
     if (gDevCfgFn)
       gDevCfgFn(copy.flashDuty, copy.vflip, copy.hmirror);
     if (gLedAckFn)
@@ -1700,7 +1499,6 @@ namespace
     gTokenInvalid = true;
     gSetupMode = true;
     gSetupAuto = true;
-    gSetupRequireSameRoom = (gQueuedCount > 0);
     gSetupEnteredMs = millis();
     gHasPendingSetup = false;
     xSemaphoreGive(gStateMutex);
@@ -1755,569 +1553,153 @@ namespace
     return false;
   }
 
-  static void processSingleQueuedEvent(const ScanEvent &ev, const char *baseUrl, const char *token)
+  static void retryUpload(int status)
   {
-    char body[320];
-    int blen = snprintf(body, sizeof(body),
-                        "{\"event_id\":\"%s\",\"mssv\":\"%s\",\"scanned_at_ms\":%lld}",
-                        ev.eventId, ev.mssv, (long long)ev.scannedAtMs);
-    if (blen <= 0 || blen > 2048 || blen >= (int)sizeof(body))
-    {
-      quarantineEvent(ev, 0, "body_too_large");
-      xSemaphoreTake(gStateMutex, portMAX_DELAY);
-      gForceSessionRefresh = true;
-      xSemaphoreGive(gStateMutex);
-      emitLog("Scan quarantined: payload size invalid");
-      return;
-    }
+    uint32_t delayMs = computeBackoffWithJitterMs(gRetryAttempt++, gHttpResp.retryAfterSec);
+    gNextRetryAtMs = millis() + delayMs;
+    emitLog("POST /scans unresolved (HTTP %d), retry in %lums", status, (unsigned long)delayMs);
+  }
 
-    char url[224];
-    snprintf(url, sizeof(url), "%s/scans", baseUrl);
-
-    uint32_t tReqMs = millis();
-    int status = performHttpsRequest(url, token, true, body, gHttpResp);
-    uint32_t reqElapsedMs = millis() - tReqMs;
-
-    if (status == 200)
-    {
-      char outcome[24] = {};
-      char attStatus[16] = {};
-      char courseCode[33] = {};
-      cJSON *root = cJSON_Parse(gHttpResp.body);
-      if (root)
-      {
-        cJSON *o = cJSON_GetObjectItemCaseSensitive(root, "outcome");
-        cJSON *s = cJSON_GetObjectItemCaseSensitive(root, "status");
-        cJSON *cc = cJSON_GetObjectItemCaseSensitive(root, "course_code");
-        if (cJSON_IsString(o) && o->valuestring)
-          strlcpy(outcome, o->valuestring, sizeof(outcome));
-        if (cJSON_IsString(s) && s->valuestring)
-          strlcpy(attStatus, s->valuestring, sizeof(attStatus));
-        if (cJSON_IsString(cc) && cc->valuestring)
-          strlcpy(courseCode, cc->valuestring, sizeof(courseCode));
-        cJSON_Delete(root);
-      }
-
-      if (strcmp(outcome, "recorded") == 0 || strcmp(outcome, "already_recorded") == 0)
-      {
-        popOldestQueueEvent();
-        uint32_t qAfter = 0, revAfter = 0;
-        getQueueTelemetryCounts(qAfter, revAfter);
-        gRetryAttempt = 0;
-        gNextRetryAtMs = 0;
-        gClockAheadRetries = 0;
-        if (qAfter == 0)
-        {
-          xSemaphoreTake(gStateMutex, portMAX_DELAY);
-          gForceSessionRefresh = true;
-          xSemaphoreGive(gStateMutex);
-        }
-        if (gLedAckFn)
-          gLedAckFn();
-        const char *statusStr = attStatus[0] ? attStatus : "ok";
-        if (courseCode[0] != '\0')
-        {
-          emitLog("Scan %s (%s, %s) in %lums | queue=%lu",
-                  outcome, statusStr, courseCode,
-                  (unsigned long)reqElapsedMs, (unsigned long)qAfter);
-          emitStatus("OK %s (%s %s)", outcome, statusStr, courseCode);
-        }
-        else
-        {
-          emitLog("Scan %s (%s) in %lums | queue=%lu",
-                  outcome, statusStr,
-                  (unsigned long)reqElapsedMs, (unsigned long)qAfter);
-          emitStatus("OK %s (%s)", outcome, statusStr);
-        }
-        return;
-      }
-
-      // Unexpected 200 body: treat conservatively with backoff
-      uint32_t waitMs = computeBackoffWithJitterMs(gRetryAttempt++, gHttpResp.retryAfterSec);
-      gNextRetryAtMs = millis() + waitMs;
-      emitLog("POST /scans 200 unexpected body, retry in %lums", (unsigned long)waitMs);
-      return;
-    }
-
-    char code[40];
-    parseErrorCode(gHttpResp.body, code);
-
-    if (status == 401 && strcmp(code, "invalid_token") == 0)
-    {
-      enterInvalidTokenSetupMode();
-      return;
-    }
-
-    if (status == 400 || status == 403 || status == 413 || status == 415)
-    {
-      quarantineEvent(ev, status, code[0] ? code : "invalid_request");
-      xSemaphoreTake(gStateMutex, portMAX_DELAY);
-      gForceSessionRefresh = true;
-      xSemaphoreGive(gStateMutex);
-      emitLog("Scan flagged (HTTP %d %s) -> review queue", status, code);
-      emitStatus("ERR HTTP %d (%s)", status, code);
-      return;
-    }
-
-    if (status == 404 && strcmp(code, "wrong_session") == 0)
-    {
-      quarantineEvent(ev, status, code);
-      xSemaphoreTake(gStateMutex, portMAX_DELAY);
-      gForceSessionRefresh = true;
-      xSemaphoreGive(gStateMutex);
-      emitLog("Scan set aside (404 wrong_session) -> refreshing session");
-      emitStatus("WRONG SESSION");
-      return;
-    }
-
-    if (status == 409 && strcmp(code, "no_active_session") == 0)
-    {
-      popOldestQueueEvent();
-      gRetryAttempt = 0;
-      xSemaphoreTake(gStateMutex, portMAX_DELAY);
-      gForceSessionRefresh = true;
-      xSemaphoreGive(gStateMutex);
-      emitLog("Scan rejected (409 no_active_session)");
-      emitStatus("NO CLASS IN ROOM");
-      return;
-    }
-
-    if (status == 409 && strcmp(code, "outside_session") == 0)
-    {
-      popOldestQueueEvent();
-      gRetryAttempt = 0;
-      xSemaphoreTake(gStateMutex, portMAX_DELAY);
-      gForceSessionRefresh = true;
-      xSemaphoreGive(gStateMutex);
-      emitLog("Scan rejected (409 outside_session)");
-      emitStatus("OUTSIDE SESSION");
-      return;
-    }
-
-    if (status == 409 && strcmp(code, "event_conflict") == 0)
-    {
-      quarantineEvent(ev, status, code);
-      xSemaphoreTake(gStateMutex, portMAX_DELAY);
-      gForceSessionRefresh = true;
-      xSemaphoreGive(gStateMutex);
-      emitLog("Scan flagged (409 event_conflict: unexpected UUID reuse)");
-      emitStatus("FLAG event_conflict");
-      return;
-    }
-
-    if (status == 422 && strcmp(code, "student_not_enrolled") == 0)
-    {
-      popOldestQueueEvent();
-      gRetryAttempt = 0;
-      xSemaphoreTake(gStateMutex, portMAX_DELAY);
-      gForceSessionRefresh = true;
-      xSemaphoreGive(gStateMutex);
-      emitLog("Scan rejected (422 student_not_enrolled)");
-      emitStatus("NOT ENROLLED");
-      return;
-    }
-
-    if (status == 422 && strcmp(code, "scan_expired") == 0)
-    {
-      quarantineEvent(ev, status, code);
-      xSemaphoreTake(gStateMutex, portMAX_DELAY);
-      gForceSessionRefresh = true;
-      xSemaphoreGive(gStateMutex);
-      emitLog("Scan set aside (422 %s)", code);
-      emitStatus("REJECT %s", code);
-      return;
-    }
-
-    if (status == 422 && strcmp(code, "clock_ahead") == 0)
-    {
-      emitLog("422 clock_ahead -> resyncing clock");
-      esp_sntp_restart();
-      pollActiveSession();
-      gClockAheadRetries++;
-      if (gClockAheadRetries <= 2)
-      {
-        gNextRetryAtMs = millis() + 2500;
-        emitStatus("CLOCK SYNC RETRY");
-      }
-      else
-      {
-        quarantineEvent(ev, status, "clock_ahead_unreliable");
-        xSemaphoreTake(gStateMutex, portMAX_DELAY);
-        gForceSessionRefresh = true;
-        xSemaphoreGive(gStateMutex);
-        gClockAheadRetries = 0;
-        emitLog("Scan flagged in review queue (unreliable capture clock)");
-        emitStatus("FLAG clock_ahead");
-      }
-      return;
-    }
-
-    // Timeout, network error, 429, 5xx, or unexpected transient error: keep exact event & backoff
-    uint32_t waitMs = computeBackoffWithJitterMs(gRetryAttempt++, gHttpResp.retryAfterSec);
-    gNextRetryAtMs = millis() + waitMs;
-    emitLog("POST /scans transient (%d %s), retry in %lums | q=%lu",
-            status, code[0] ? code : "net", (unsigned long)waitMs, (unsigned long)gQueuedCount);
+  static const char *jsonString(cJSON *object, const char *name)
+  {
+    cJSON *field = cJSON_GetObjectItemCaseSensitive(object, name);
+    return cJSON_IsString(field) && field->valuestring ? field->valuestring : "";
   }
 
   static void processQueuedBatch()
   {
-    ScanEvent batch[BATCH_FLUSH_MAX] = {};
-    size_t count = peekBatchQueueEvents(batch, BATCH_FLUSH_MAX);
-    if (count == 0)
-      return;
-
-    char baseUrl[192];
-    char token[256];
+    char url[224], token[256];
     xSemaphoreTake(gStateMutex, portMAX_DELAY);
     if (!gProvisioned || gTokenInvalid)
     {
       xSemaphoreGive(gStateMutex);
       return;
     }
-    strlcpy(baseUrl, gCfg.baseUrl, sizeof(baseUrl));
+    snprintf(url, sizeof(url), "%s/scans", gCfg.baseUrl);
     strlcpy(token, gCfg.token, sizeof(token));
     xSemaphoreGive(gStateMutex);
 
-    uint32_t qBefore = 0;
-    uint32_t revBefore = 0;
-    getQueueTelemetryCounts(qBefore, revBefore);
-    uint32_t remaining = (qBefore > count) ? (qBefore - (uint32_t)count) : 0;
+    ScanEvent batch[BATCH_FLUSH_MAX] = {};
+    size_t count = peekBatchQueueEvents(batch, BATCH_FLUSH_MAX);
+    if (!count) return;
 
-    size_t pos = 0;
-    int n = snprintf(gBatchBody + pos, sizeof(gBatchBody) - pos, "{\"scans\":[");
-    if (n <= 0 || (size_t)n >= sizeof(gBatchBody) - pos)
+    size_t pos = strlcpy(gBatchBody, "{\"scans\":[", sizeof(gBatchBody));
+    for (size_t i = 0; i < count; ++i)
     {
-      processSingleQueuedEvent(batch[0], baseUrl, token);
-      return;
-    }
-    pos += (size_t)n;
-
-    for (size_t i = 0; i < count; i++)
-    {
-      n = snprintf(gBatchBody + pos, sizeof(gBatchBody) - pos,
-                   "%s{\"event_id\":\"%s\",\"mssv\":\"%s\",\"scanned_at_ms\":%lld}",
-                   (i > 0) ? "," : "",
-                   batch[i].eventId, batch[i].mssv, (long long)batch[i].scannedAtMs);
-      if (n <= 0 || (size_t)n >= sizeof(gBatchBody) - pos)
+      if (i) gBatchBody[pos++] = ',';
+      int n = formatScan(gBatchBody + pos, sizeof(gBatchBody) - pos, batch[i]);
+      if (n <= 0 || (size_t)n + 3 > sizeof(gBatchBody) - pos)
       {
-        processSingleQueuedEvent(batch[0], baseUrl, token);
+        emitStatus("SCAN SERIALIZATION FAILED");
+        gHttpResp.retryAfterSec = -1;
+        retryUpload(0);
         return;
       }
-      pos += (size_t)n;
+      pos += n;
     }
+    strcpy(gBatchBody + pos, "]}");
 
-    n = snprintf(gBatchBody + pos, sizeof(gBatchBody) - pos,
-                 "],\"pending_after\":%lu,\"review_count\":%lu}",
-                 (unsigned long)remaining, (unsigned long)revBefore);
-    if (n <= 0 || (size_t)n >= sizeof(gBatchBody) - pos)
-    {
-      processSingleQueuedEvent(batch[0], baseUrl, token);
-      return;
-    }
-
-    char url[224];
-    snprintf(url, sizeof(url), "%s/scans/batch", baseUrl);
-
-    uint32_t tReqMs = millis();
     int status = performHttpsRequest(url, token, true, gBatchBody, gHttpResp);
-    uint32_t reqElapsedMs = millis() - tReqMs;
-
-    if (status == 200)
-    {
-      cJSON *root = cJSON_Parse(gHttpResp.body);
-      cJSON *results = root ? cJSON_GetObjectItemCaseSensitive(root, "results") : nullptr;
-      if (!root || !cJSON_IsArray(results))
-      {
-        if (root)
-          cJSON_Delete(root);
-        uint32_t waitMs = computeBackoffWithJitterMs(gRetryAttempt++, gHttpResp.retryAfterSec);
-        gNextRetryAtMs = millis() + waitMs;
-        emitLog("POST /scans/batch 200 unexpected body, retry in %lums", (unsigned long)waitMs);
-        return;
-      }
-
-      cJSON *srvTimeItem = cJSON_GetObjectItemCaseSensitive(root, "server_time_ms");
-      if (cJSON_IsNumber(srvTimeItem))
-      {
-        int64_t srvMs = (int64_t)llround(srvTimeItem->valuedouble);
-        if (srvMs > MIN_VALID_UNIX_MS)
-        {
-          int64_t localMs = getUtcNowMs();
-          if (!gClockSynced || llabs(localMs - srvMs) > 1500)
-            setSystemUtcMs(srvMs);
-          xSemaphoreTake(gStateMutex, portMAX_DELAY);
-          gClockSynced = true;
-          xSemaphoreGive(gStateMutex);
-        }
-      }
-
-      maybeHandleRemoteReviewClear(root);
-
-      bool removeMask[BATCH_FLUSH_MAX] = {};
-      bool matchedMask[BATCH_FLUSH_MAX] = {};
-      bool clockAheadMask[BATCH_FLUSH_MAX] = {};
-      size_t okCount = 0;
-      size_t quarantinedCount = 0;
-      size_t discardedCount = 0;
-      bool needClockResync = false;
-      bool hadTransient = false;
-      char lastOutcome[24] = {};
-      char lastStatus[16] = {};
-      char lastCourse[33] = {};
-      char lastRejectCode[40] = {};
-      int lastRejectHttp = 0;
-
-      size_t arrayIdx = 0;
-      cJSON *item = nullptr;
-      cJSON_ArrayForEach(item, results)
-      {
-        if (!cJSON_IsObject(item))
-        {
-          arrayIdx++;
-          continue;
-        }
-
-        cJSON *evIdItem = cJSON_GetObjectItemCaseSensitive(item, "event_id");
-        const char *evId = (cJSON_IsString(evIdItem) && evIdItem->valuestring) ? evIdItem->valuestring : "";
-
-        size_t idx = count;
-        if (evId[0] != '\0')
-        {
-          for (size_t k = 0; k < count; k++)
-          {
-            if (!matchedMask[k] && strcmp(batch[k].eventId, evId) == 0)
-            {
-              idx = k;
-              break;
-            }
-          }
-        }
-        else if (arrayIdx < count && !matchedMask[arrayIdx])
-        {
-          idx = arrayIdx;
-        }
-        arrayIdx++;
-
-        if (idx >= count)
-          continue;
-        matchedMask[idx] = true;
-
-        cJSON *httpItem = cJSON_GetObjectItemCaseSensitive(item, "http_status");
-        int itemHttp = cJSON_IsNumber(httpItem) ? (int)llround(httpItem->valuedouble) : 0;
-
-        if (itemHttp == 200)
-        {
-          char outcome[24] = {};
-          char attStatus[16] = {};
-          char courseCode[33] = {};
-          cJSON *o = cJSON_GetObjectItemCaseSensitive(item, "outcome");
-          cJSON *s = cJSON_GetObjectItemCaseSensitive(item, "status");
-          cJSON *cc = cJSON_GetObjectItemCaseSensitive(item, "course_code");
-          if (cJSON_IsString(o) && o->valuestring)
-            strlcpy(outcome, o->valuestring, sizeof(outcome));
-          if (cJSON_IsString(s) && s->valuestring)
-            strlcpy(attStatus, s->valuestring, sizeof(attStatus));
-          if (cJSON_IsString(cc) && cc->valuestring)
-            strlcpy(courseCode, cc->valuestring, sizeof(courseCode));
-
-          if (strcmp(outcome, "recorded") == 0 || strcmp(outcome, "already_recorded") == 0)
-          {
-            removeMask[idx] = true;
-            okCount++;
-            strlcpy(lastOutcome, outcome, sizeof(lastOutcome));
-            strlcpy(lastStatus, attStatus[0] ? attStatus : "ok", sizeof(lastStatus));
-            strlcpy(lastCourse, courseCode, sizeof(lastCourse));
-          }
-          else
-          {
-            hadTransient = true;
-          }
-          continue;
-        }
-
-        char itemCode[40] = {};
-        cJSON *cItem = cJSON_GetObjectItemCaseSensitive(item, "code");
-        if (cJSON_IsString(cItem) && cItem->valuestring)
-          strlcpy(itemCode, cItem->valuestring, sizeof(itemCode));
-
-        bool discardNoReview =
-            (itemHttp == 409 &&
-             (strcmp(itemCode, "no_active_session") == 0 ||
-              strcmp(itemCode, "outside_session") == 0)) ||
-            (itemHttp == 422 && strcmp(itemCode, "student_not_enrolled") == 0);
-
-        bool quarantineFault =
-            !discardNoReview &&
-            ((itemHttp == 400 || itemHttp == 403 || itemHttp == 404 ||
-              itemHttp == 409 || itemHttp == 413 || itemHttp == 415) ||
-             (itemHttp == 422 && strcmp(itemCode, "scan_expired") == 0));
-
-        if (discardNoReview)
-        {
-          const char *codeStr = itemCode[0] ? itemCode : "rejected";
-          removeMask[idx] = true;
-          discardedCount++;
-          lastRejectHttp = itemHttp;
-          strlcpy(lastRejectCode, codeStr, sizeof(lastRejectCode));
-          emitLog("Scan rejected (%d %s)", itemHttp, codeStr);
-        }
-        else if (quarantineFault)
-        {
-          const char *codeStr = itemCode[0] ? itemCode : "invalid_request";
-          appendReviewEvent(batch[idx], itemHttp, codeStr);
-          removeMask[idx] = true;
-          quarantinedCount++;
-          lastRejectHttp = itemHttp;
-          strlcpy(lastRejectCode, codeStr, sizeof(lastRejectCode));
-          emitLog("Scan set aside (%d %s) -> review queue", itemHttp, codeStr);
-        }
-        else if (itemHttp == 422 && strcmp(itemCode, "clock_ahead") == 0)
-        {
-          clockAheadMask[idx] = true;
-          needClockResync = true;
-        }
-        else
-        {
-          hadTransient = true;
-        }
-      }
-      cJSON_Delete(root);
-
-      for (size_t k = 0; k < count; k++)
-      {
-        if (!matchedMask[k])
-          hadTransient = true;
-      }
-
-      bool clockAheadQuarantined = false;
-      if (needClockResync)
-      {
-        gClockAheadRetries++;
-        if (gClockAheadRetries > 2)
-        {
-          for (size_t k = 0; k < count; k++)
-          {
-            if (clockAheadMask[k])
-            {
-              appendReviewEvent(batch[k], 422, "clock_ahead_unreliable");
-              removeMask[k] = true;
-              quarantinedCount++;
-            }
-          }
-          gClockAheadRetries = 0;
-          needClockResync = false;
-          clockAheadQuarantined = true;
-          emitLog("Scan flagged in review queue (unreliable capture clock)");
-        }
-      }
-
-      removeBatchQueueEvents(removeMask, count);
-
-      uint32_t qAfter = 0;
-      uint32_t revAfter = 0;
-      getQueueTelemetryCounts(qAfter, revAfter);
-
-      if (okCount > 0)
-      {
-        if (gLedAckFn)
-          gLedAckFn();
-        gRetryAttempt = 0;
-        if (!needClockResync && !hadTransient)
-          gNextRetryAtMs = 0;
-        if (!needClockResync)
-          gClockAheadRetries = 0;
-
-        if (lastCourse[0] != '\0')
-        {
-          emitLog("Batch flushed: ok=%u (%s, %s) q=%lu rev=%lu in %lums",
-                  (unsigned)okCount, lastStatus[0] ? lastStatus : "ok", lastCourse,
-                  (unsigned long)qAfter, (unsigned long)revAfter, (unsigned long)reqElapsedMs);
-        }
-        else
-        {
-          emitLog("Batch flushed: ok=%u q=%lu rev=%lu in %lums",
-                  (unsigned)okCount,
-                  (unsigned long)qAfter, (unsigned long)revAfter, (unsigned long)reqElapsedMs);
-        }
-
-        if (count == 1 && okCount == 1)
-        {
-          if (lastCourse[0] != '\0')
-            emitStatus("OK %s (%s %s)", lastOutcome, lastStatus, lastCourse);
-          else
-            emitStatus("OK %s (%s)", lastOutcome, lastStatus);
-        }
-        else
-        {
-          if (lastCourse[0] != '\0')
-            emitStatus("OK BATCH %u (%s)", (unsigned)okCount, lastCourse);
-          else
-            emitStatus("OK BATCH %u", (unsigned)okCount);
-        }
-      }
-      else if (clockAheadQuarantined)
-      {
-        emitStatus("FLAG clock_ahead");
-      }
-      else if (quarantinedCount > 0 || discardedCount > 0)
-      {
-        gRetryAttempt = 0;
-        if (lastRejectHttp == 409 && strcmp(lastRejectCode, "no_active_session") == 0)
-          emitStatus("NO CLASS IN ROOM");
-        else if (lastRejectHttp == 422 && strcmp(lastRejectCode, "student_not_enrolled") == 0)
-          emitStatus("NOT ENROLLED");
-        else if (lastRejectHttp == 409 && strcmp(lastRejectCode, "outside_session") == 0)
-          emitStatus("OUTSIDE SESSION");
-        else
-          emitStatus("REJECT %s", lastRejectCode[0] ? lastRejectCode : "err");
-      }
-
-      if (quarantinedCount > 0 || discardedCount > 0 || qAfter != remaining)
-      {
-        xSemaphoreTake(gStateMutex, portMAX_DELAY);
-        gForceSessionRefresh = true;
-        xSemaphoreGive(gStateMutex);
-      }
-
-      if (needClockResync)
-      {
-        emitLog("422 clock_ahead -> resyncing clock");
-        esp_sntp_restart();
-        pollActiveSession();
-        gNextRetryAtMs = millis() + 2500;
-        emitStatus("CLOCK SYNC RETRY");
-      }
-      else if (hadTransient)
-      {
-        uint32_t waitMs = computeBackoffWithJitterMs(gRetryAttempt++, gHttpResp.retryAfterSec);
-        gNextRetryAtMs = millis() + waitMs;
-        emitLog("POST /scans/batch partial transient, retry in %lums | q=%lu",
-                (unsigned long)waitMs, (unsigned long)qAfter);
-      }
-      return;
-    }
-
-    char code[40];
-    parseErrorCode(gHttpResp.body, code);
-
-    if (status == 401 && strcmp(code, "invalid_token") == 0)
+    if (status == 401)
     {
       enterInvalidTokenSetupMode();
       return;
     }
-
-    if (status == 404 && (code[0] == '\0' || strcmp(code, "not_found") == 0))
+    cJSON *root = status == 200 && !gHttpResp.truncated ? cJSON_Parse(gHttpResp.body) : nullptr;
+    cJSON *results = root ? cJSON_GetObjectItemCaseSensitive(root, "results") : nullptr;
+    if (!cJSON_IsArray(results))
     {
-      emitLog("POST /scans/batch unavailable (404), falling back to single POST /scans");
-      processSingleQueuedEvent(batch[0], baseUrl, token);
+      cJSON_Delete(root);
+      retryUpload(status);
       return;
     }
+    applyServerClock(root);
+    maybeHandleRemoteReviewClear(root);
 
-    // Timeout, network error, 429, 5xx, or unexpected transient error: keep entire batch & backoff
-    uint32_t waitMs = computeBackoffWithJitterMs(gRetryAttempt++, gHttpResp.retryAfterSec);
-    gNextRetryAtMs = millis() + waitMs;
-    emitLog("POST /scans/batch transient (%d %s), retry in %lums | q=%lu",
-            status, code[0] ? code : "net", (unsigned long)waitMs, (unsigned long)qBefore);
+    // Retry budgets follow retained events when the queue is compacted.
+    static uint8_t clockAttempts[BATCH_FLUSH_MAX] = {};
+    uint8_t remainingAttempts[BATCH_FLUSH_MAX] = {};
+    bool removeMask[BATCH_FLUSH_MAX] = {};
+    bool resync = false;
+    size_t retained = 0, accepted = 0, reviewed = 0, rejected = 0;
+    for (size_t i = 0; i < count; ++i)
+    {
+      // Never delete by position. Missing or ambiguous acknowledgments retry.
+      cJSON *result = nullptr, *item = nullptr;
+      cJSON_ArrayForEach(item, results)
+      {
+        if (strcmp(jsonString(item, "event_id"), batch[i].eventId)) continue;
+        if (result) { result = nullptr; break; }
+        result = item;
+      }
+      cJSON *http = result ? cJSON_GetObjectItemCaseSensitive(result, "http_status") : nullptr;
+      int code = cJSON_IsNumber(http) ? http->valueint : 0;
+      const char *value = result ? jsonString(result, code == 200 ? "outcome" : "code") : "";
+      switch (classifyScan(code, value))
+      {
+      case ScanAction::Complete:
+        ++accepted;
+        removeMask[i] = true;
+        if (count == 1)
+          emitStatus("OK %s (%s %s)", value, jsonString(result, "status"), jsonString(result, "course_code"));
+        break;
+      case ScanAction::Reject:
+        ++rejected;
+        removeMask[i] = true;
+        emitStatus("REJECT %s", value);
+        break;
+      case ScanAction::SyncClock:
+        if (clockAttempts[i] < 2)
+        {
+          ++clockAttempts[i];
+          resync = true;
+          break;
+        }
+        value = "clock_ahead_unreliable";
+        // fall through
+      case ScanAction::Review:
+        if (appendReviewEvent(batch[i], code, value))
+        {
+          ++reviewed;
+          removeMask[i] = true;
+          emitStatus("REVIEW %s", value);
+        }
+        else emitStatus("REVIEW STORAGE FULL OR UNAVAILABLE");
+        break;
+      case ScanAction::Retry:
+        break;
+      }
+      if (!removeMask[i]) remainingAttempts[retained++] = clockAttempts[i];
+    }
+    cJSON_Delete(root);
+
+    if (retained != count && !removeBatchQueueEvents(removeMask, count))
+    {
+      emitStatus("QUEUE UPDATE FAILED");
+      retryUpload(status);
+      return;
+    }
+    memcpy(clockAttempts, remainingAttempts, sizeof(clockAttempts));
+    if (accepted && gLedAckFn) gLedAckFn();
+    if (count > 1)
+      emitStatus("BATCH OK %u REJECT %u REVIEW %u RETRY %u", (unsigned)accepted,
+                 (unsigned)rejected, (unsigned)reviewed, (unsigned)retained);
+
+    if (!gQueuedCount || reviewed || resync)
+    {
+      xSemaphoreTake(gStateMutex, portMAX_DELAY);
+      gForceSessionRefresh = true;
+      xSemaphoreGive(gStateMutex);
+    }
+    if (resync)
+    {
+      esp_sntp_restart();
+      gNextRetryAtMs = millis() + 2500;
+    }
+    else if (retained)
+      retryUpload(status);
+    else
+      gRetryAttempt = gNextRetryAtMs = 0;
   }
 
   static void lopqrNetTask(void *pvParameters)
@@ -2361,7 +1743,7 @@ namespace
         else
         {
           xSemaphoreTake(gStateMutex, portMAX_DELAY);
-          forgetRecentScan(newEv.mssv);
+          presentations.forget(newEv.mssv);
           xSemaphoreGive(gStateMutex);
           emitStatus("QUEUE FULL!");
           emitLog("ERROR: Flash queue full (%lu), scan dropped", (unsigned long)gQueuedCount);
@@ -2475,7 +1857,7 @@ namespace
           pollActiveSession();
         }
 
-        if (gQueuedCount > 0 && nowMs >= gNextRetryAtMs)
+        if (gQueuedCount > 0 && (!gNextRetryAtMs || (int32_t)(millis() - gNextRetryAtMs) >= 0))
         {
           processQueuedBatch();
         }
@@ -2509,16 +1891,18 @@ bool lopqrInit(LopqrLogFn logFn, LopqrStatusFn statusFn, LopqrLedFn ledAckFn,
   if (!gStateMutex || !gFsMutex || !gCaptureQueue)
     return false;
 
-  if (!LittleFS.begin(true))
+  if (!mountQueueStorage())
   {
     emitLog("LittleFS mount failed!");
     return false;
   }
 
-  xSemaphoreTake(gFsMutex, portMAX_DELAY);
-  gQueuedCount = countFileLinesLocked(QUEUE_PATH);
-  gReviewCount = countFileLinesLocked(REVIEW_PATH);
-  xSemaphoreGive(gFsMutex);
+  remove(QUEUE_TMP_PATH);
+  if (!countQueue(QUEUE_PATH, gQueuedCount) || !countQueue(REVIEW_PATH, gReviewCount))
+  {
+    emitLog("Cannot read the pending or review queue");
+    return false;
+  }
 
   Preferences prefs;
   if (prefs.begin(NVS_NAMESPACE, true))
@@ -2634,7 +2018,6 @@ void lopqrSetSetupMode(bool enable)
   xSemaphoreTake(gStateMutex, portMAX_DELAY);
   gSetupMode = enable;
   gSetupAuto = false;
-  gSetupRequireSameRoom = false;
   if (enable)
   {
     gSetupEnteredMs = millis();
@@ -2658,6 +2041,13 @@ bool lopqrIsSetupMode()
   return active;
 }
 
+void lopqrFinishFrame()
+{
+  xSemaphoreTake(gStateMutex, portMAX_DELAY);
+  presentations.finishFrame(millis(), gCfg.debounceMs);
+  xSemaphoreGive(gStateMutex);
+}
+
 void lopqrOnQrDecoded(const char *rawText, size_t rawLen)
 {
   if (!gStateMutex || !rawText || rawLen == 0)
@@ -2665,10 +2055,8 @@ void lopqrOnQrDecoded(const char *rawText, size_t rawLen)
 
   bool setupMode = false;
   bool setupBusy = false;
-  bool requireSameRoom = false;
   bool wifiConfigured = false;
   char allowedOrigin[128] = {};
-  char currentRoomId[65] = {};
   bool provisioned = false;
   bool tokenInvalid = false;
   bool clockSynced = false;
@@ -2676,32 +2064,21 @@ void lopqrOnQrDecoded(const char *rawText, size_t rawLen)
   xSemaphoreTake(gStateMutex, portMAX_DELAY);
   setupMode = gSetupMode;
   setupBusy = gSetupInProgress || gHasPendingSetup;
-  requireSameRoom = gSetupRequireSameRoom;
   wifiConfigured = gWifiConfigured;
   strlcpy(allowedOrigin, gCfg.allowedOrigin, sizeof(allowedOrigin));
-  strlcpy(currentRoomId, gCfg.roomId, sizeof(currentRoomId));
   provisioned = gProvisioned;
   tokenInvalid = gTokenInvalid;
   clockSynced = gClockSynced;
   xSemaphoreGive(gStateMutex);
 
+  if (setupBusy) return;
   if (setupMode)
   {
-    if (setupBusy)
-      return;
-
     SetupCandidate cand = {};
     if (!parseSetupQr(rawText, rawLen, allowedOrigin, cand))
     {
       emitLog("Setup QR rejected (invalid format or disallowed origin)");
       emitStatus("SETUP QR INVALID");
-      return;
-    }
-
-    if (!cand.isClaimCode && requireSameRoom && currentRoomId[0] != '\0' && strcmp(cand.roomId, currentRoomId) != 0)
-    {
-      emitLog("Setup QR room_id mismatch while queued scans exist (scan same room QR or run CLEAR:PROV)");
-      emitStatus("WRONG ROOM QR");
       return;
     }
 
@@ -2749,12 +2126,11 @@ void lopqrOnQrDecoded(const char *rawText, size_t rawLen)
 
   uint32_t nowTick = millis();
   xSemaphoreTake(gStateMutex, portMAX_DELAY);
-  if (isDuplicateRecentScan(mssv, nowTick))
+  if (!presentations.accept(mssv, nowTick, gCfg.debounceMs))
   {
     xSemaphoreGive(gStateMutex);
     return;
   }
-  recordRecentScan(mssv, nowTick);
   xSemaphoreGive(gStateMutex);
 
   ScanEvent ev = {};
@@ -2765,7 +2141,7 @@ void lopqrOnQrDecoded(const char *rawText, size_t rawLen)
   if (xQueueSend(gCaptureQueue, &ev, 0) != pdTRUE)
   {
     xSemaphoreTake(gStateMutex, portMAX_DELAY);
-    forgetRecentScan(ev.mssv);
+    presentations.forget(ev.mssv);
     xSemaphoreGive(gStateMutex);
     emitStatus("BUSY - RETRY SCAN");
   }
@@ -2836,25 +2212,20 @@ void lopqrClearProvisioning()
   Preferences prefs;
   if (prefs.begin(NVS_NAMESPACE, false))
   {
-    prefs.remove("base_url");
-    prefs.remove("room_id");
+    // Preserve the pending queue owner across token clearing and reset.
     prefs.remove("room_label");
     prefs.remove("token");
     prefs.end();
   }
 
   xSemaphoreTake(gStateMutex, portMAX_DELAY);
-  gCfg.baseUrl[0] = '\0';
-  gCfg.roomId[0] = '\0';
   gCfg.roomLabel[0] = '\0';
   gCfg.token[0] = '\0';
-  gSession = {};
   gProvisioned = false;
   gTokenInvalid = false;
   gHasPendingSetup = false;
   gSetupMode = true;
   gSetupAuto = true;
-  gSetupRequireSameRoom = false;
   gSetupEnteredMs = millis();
   xSemaphoreGive(gStateMutex);
 
@@ -2863,14 +2234,19 @@ void lopqrClearProvisioning()
   refreshLedState(WiFi.status() == WL_CONNECTED);
 }
 
-void lopqrClearReviewQueue()
+bool lopqrClearReviewQueue()
 {
   if (!gFsMutex)
-    return;
+    return false;
   xSemaphoreTake(gFsMutex, portMAX_DELAY);
-  LittleFS.remove(REVIEW_PATH);
-  gReviewCount = 0;
+  const bool cleared = remove(REVIEW_PATH) == 0 || errno == ENOENT;
+  if (cleared) gReviewCount = 0;
   xSemaphoreGive(gFsMutex);
+  if (!cleared)
+  {
+    emitStatus("REVIEW CLEAR FAILED");
+    return false;
+  }
   if (gStateMutex)
   {
     xSemaphoreTake(gStateMutex, portMAX_DELAY);
@@ -2878,6 +2254,7 @@ void lopqrClearReviewQueue()
     xSemaphoreGive(gStateMutex);
   }
   emitLog("Review queue cleared");
+  return true;
 }
 
 void lopqrDumpReviewQueue()
@@ -2885,30 +2262,22 @@ void lopqrDumpReviewQueue()
   if (!gFsMutex)
     return;
   xSemaphoreTake(gFsMutex, portMAX_DELAY);
-  if (!LittleFS.exists(REVIEW_PATH))
-  {
-    xSemaphoreGive(gFsMutex);
-    emitLog("Review queue is empty");
-    return;
-  }
-  File f = LittleFS.open(REVIEW_PATH, "r");
+  FILE *f = fopen(REVIEW_PATH, "r");
   if (!f)
   {
+    const bool missing = errno == ENOENT;
     xSemaphoreGive(gFsMutex);
-    emitLog("Failed to open /review.jsonl");
+    emitLog(missing ? "Review queue is empty" : "Failed to open /review.jsonl");
     return;
   }
   uint32_t idx = 0;
-  while (f.available())
+  char line[256];
+  while (fgets(line, sizeof(line), f))
   {
-    String line = f.readStringUntil('\n');
-    line.trim();
-    if (line.length() == 0)
-      continue;
-    idx++;
-    emitLog("REVIEW[%lu]: %s", (unsigned long)idx, line.c_str());
+    line[strcspn(line, "\r\n")] = 0;
+    if (*line) emitLog("REVIEW[%lu]: %s", (unsigned long)++idx, line);
   }
-  f.close();
+  fclose(f);
   xSemaphoreGive(gFsMutex);
   if (idx == 0)
     emitLog("Review queue is empty");
@@ -2945,16 +2314,13 @@ void lopqrLogStatus()
   bool setup = gSetupMode;
   char room[65];
   strlcpy(room, gCfg.roomLabel[0] ? gCfg.roomLabel : (gCfg.roomId[0] ? gCfg.roomId : "none"), sizeof(room));
-  SessionInfo sess = gSession;
   xSemaphoreGive(gStateMutex);
 
-  emitLog("STATUS | WiFi=%s(%ddBm) | Clock=%s | Room=%s | Prov=%s | Sess=%s(%s) | Q=%lu | Rev=%lu | Setup=%s | intFree=%u maxBlk=%u",
+  emitLog("STATUS | WiFi=%s(%ddBm) | Clock=%s | Room=%s | Prov=%s | Q=%lu | Rev=%lu | Setup=%s | intFree=%u maxBlk=%u",
           wifiUp ? "UP" : "DOWN", rssi,
           clk ? (gSntpSynced ? "SNTP+SRV" : "SRV") : "UNSYNCED",
           room,
           prov ? (tokBad ? "INVALID_TOKEN" : "OK") : "NONE",
-          sess.hasSession ? (sess.courseCode[0] ? sess.courseCode : "active") : "none",
-          sess.hasSession ? (sess.state[0] ? sess.state : "open") : "-",
           (unsigned long)gQueuedCount,
           (unsigned long)gReviewCount,
           setup ? "ON" : "OFF",
