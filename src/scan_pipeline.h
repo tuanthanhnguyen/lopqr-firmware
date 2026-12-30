@@ -89,11 +89,71 @@ inline ScanAction classifyScan(int status, const char *value)
   return ScanAction::Retry;
 }
 
-// Empty candidateRoom means a claim code. Send expected_room_id to /claim
-// and verify the returned ID before installing the token.
-inline bool queueAllowsSetup(bool pending, const char *base, const char *room,
-                             const char *candidateBase, const char *candidateRoom)
+// Tracks per-event clock_ahead retries by event_id so dropped or compacted rows
+// can never shift one event's retry budget onto another.
+template <size_t Capacity = 8>
+class ClockRetryTracker
 {
-  return !pending || (room[0] && !strcmp(base, candidateBase) &&
-                      (!candidateRoom[0] || !strcmp(room, candidateRoom)));
+  struct Entry
+  {
+    char eventId[37];
+    uint8_t attempts;
+  };
+  Entry entries[Capacity] = {};
+
+public:
+  // Returns true while retries remain (attempts < maxRetries), or false once
+  // exhausted so the caller quarantines the event.
+  bool recordAttempt(const char *eventId, uint8_t maxRetries = 2)
+  {
+    if (!eventId || !eventId[0]) return false;
+    const size_t len = strlen(eventId);
+    if (len >= sizeof(entries[0].eventId)) return false;
+    Entry *slot = nullptr;
+    for (auto &e : entries)
+    {
+      if (!strcmp(e.eventId, eventId))
+      {
+        if (e.attempts >= maxRetries) return false;
+        ++e.attempts;
+        return true;
+      }
+      if (!e.eventId[0] && !slot) slot = &e;
+    }
+    if (!slot || maxRetries == 0) return false;
+    memcpy(slot->eventId, eventId, len + 1);
+    slot->attempts = 1;
+    return true;
+  }
+
+  void retainOnly(const char *const activeIds[], size_t count)
+  {
+    for (auto &e : entries)
+    {
+      if (!e.eventId[0]) continue;
+      bool keep = false;
+      for (size_t i = 0; i < count; ++i)
+      {
+        if (activeIds[i] && !strcmp(e.eventId, activeIds[i]))
+        {
+          keep = true;
+          break;
+        }
+      }
+      if (!keep) e = {};
+    }
+  }
+
+  void clear()
+  {
+    for (auto &e : entries) e = {};
+  }
+};
+
+// Quick-pairing claim codes only: when scans are pending, require the original
+// server URL (room identity is enforced via expected_room_id on POST /claim).
+inline bool queueAllowsSetup(bool pending, const char *base, const char *room,
+                             const char *candidateBase)
+{
+  return !pending || (room[0] && !strcmp(base, candidateBase));
 }

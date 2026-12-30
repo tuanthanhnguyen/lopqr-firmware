@@ -41,12 +41,25 @@ static void testQueue()
 int main()
 {
   testQueue();
-  assert(queueAllowsSetup(false, "host", "A", "other", "B"));
-  assert(queueAllowsSetup(true, "host", "A", "host", "A"));
-  assert(queueAllowsSetup(true, "host", "A", "host", "")); // guarded /claim
-  assert(!queueAllowsSetup(true, "host", "A", "other", "A"));
-  assert(!queueAllowsSetup(true, "host", "A", "host", "B"));
-  assert(!queueAllowsSetup(true, "host", "", "host", "B"));
+  assert(queueAllowsSetup(false, "host", "A", "other"));
+  assert(queueAllowsSetup(true, "host", "A", "host"));
+  assert(!queueAllowsSetup(true, "host", "A", "other"));
+  assert(!queueAllowsSetup(true, "host", "", "host"));
+
+  // Clock retry budgets follow event_id rather than batch slot position.
+  ClockRetryTracker<8> retries;
+  assert(retries.recordAttempt("ev-1"));
+  assert(retries.recordAttempt("ev-1"));
+  assert(!retries.recordAttempt("ev-1")); // exhausted after 2 retries
+  const char *shiftedBatch[] = {"ev-2", "ev-1"};
+  retries.retainOnly(shiftedBatch, 2);
+  assert(retries.recordAttempt("ev-2"));  // unaffected by ev-1's attempts
+  assert(!retries.recordAttempt("ev-1")); // still exhausted even after shifting slot
+  const char *afterDrop[] = {"ev-2"};
+  retries.retainOnly(afterDrop, 1);
+  assert(retries.recordAttempt("ev-1"));  // pruned once no longer in batch
+  retries.clear();
+  assert(retries.recordAttempt("ev-2"));
   PresentationFilter f;
   assert(!f.accept("123456789012345678901234567890123", 0, 3000));
   assert(f.accept("DD", 0, 3000));

@@ -76,24 +76,11 @@ namespace
 
   struct SetupCandidate
   {
-    bool isClaimCode;
-    char claimCode[32];
+    char claimCode[17];
     char baseUrl[192];
-    char roomId[65];
-    char token[256];
     bool hasWifi;
     char wifiSsid[65];
     char wifiPass[65];
-    bool hasNtp;
-    char ntpServer[65];
-    bool hasFlash;
-    uint8_t flashDuty;
-    bool hasVflip;
-    int8_t vflip;
-    bool hasHmirror;
-    int8_t hmirror;
-    bool hasDebounce;
-    uint32_t debounceMs;
   };
 
   struct HttpResponseBuffer
@@ -217,6 +204,7 @@ namespace
   }
 
   static PresentationFilter presentations;
+  static ClockRetryTracker<BATCH_FLUSH_MAX> gClockRetries;
 
   static void emitLog(const char *fmt, ...)
   {
@@ -273,25 +261,6 @@ namespace
         return false;
     }
     return true;
-  }
-
-  static bool isAllowedBaseUrl(const char *baseUrl, const char *allowedOrigin)
-  {
-    if (!baseUrl || !allowedOrigin || !hasValidOriginSyntax(allowedOrigin))
-      return false;
-    if (strncmp(baseUrl, "https://", 8) != 0)
-      return false;
-    for (const char *p = baseUrl; *p != '\0'; p++)
-    {
-      unsigned char c = (unsigned char)*p;
-      if (c <= ' ' || c == '@' || c == '?' || c == '#')
-        return false;
-    }
-    char expected[256];
-    int n = snprintf(expected, sizeof(expected), "%s%s", allowedOrigin, REQUIRED_API_PATH);
-    if (n <= 0 || n >= (int)sizeof(expected))
-      return false;
-    return strcmp(baseUrl, expected) == 0;
   }
 
   static void generateUuidV4(char out[37])
@@ -511,10 +480,12 @@ namespace
     return true;
   }
 
-  static bool parseCompactSetupQr(const char *rawText, size_t rawLen, const char *allowedOrigin, SetupCandidate &out)
+  static bool parseSetupQr(const char *rawText, size_t rawLen, const char *allowedOrigin, SetupCandidate &out)
   {
-    if (!rawText || rawLen < 6 || !hasValidOriginSyntax(allowedOrigin))
+    if (!rawText || rawLen < 6 || rawLen > MAX_SETUP_QR_BYTES || !hasValidOriginSyntax(allowedOrigin))
       return false;
+
+    memset(&out, 0, sizeof(out));
     if (strncasecmp(rawText, "LQR1:", 5) == 0)
     {
       char code[17] = {};
@@ -523,7 +494,6 @@ namespace
       int n = snprintf(out.baseUrl, sizeof(out.baseUrl), "%s%s", allowedOrigin, REQUIRED_API_PATH);
       if (n <= 0 || n >= (int)sizeof(out.baseUrl))
         return false;
-      out.isClaimCode = true;
       strlcpy(out.claimCode, code, sizeof(out.claimCode));
       return true;
     }
@@ -562,7 +532,6 @@ namespace
     if (n <= 0 || n >= (int)sizeof(out.baseUrl))
       return false;
 
-    out.isClaimCode = true;
     strlcpy(out.claimCode, code, sizeof(out.claimCode));
     if (ssid[0] != '\0')
     {
@@ -571,151 +540,6 @@ namespace
       strlcpy(out.wifiPass, pass, sizeof(out.wifiPass));
     }
     return true;
-  }
-
-  static bool parseSetupQr(const char *rawText, size_t rawLen, const char *allowedOrigin, SetupCandidate &out)
-  {
-    if (!rawText || rawLen == 0 || rawLen > MAX_SETUP_QR_BYTES)
-      return false;
-
-    memset(&out, 0, sizeof(out));
-    if (strncasecmp(rawText, "LQR1:", 5) == 0 || strncasecmp(rawText, "LQR1|", 5) == 0)
-    {
-      return parseCompactSetupQr(rawText, rawLen, allowedOrigin, out);
-    }
-
-    cJSON *root = cJSON_ParseWithLength(rawText, rawLen);
-    if (!root)
-      return false;
-
-    bool valid = false;
-    if (cJSON_IsObject(root))
-    {
-      int matchCount = 0;
-      cJSON *matchedObj = nullptr;
-      for (cJSON *child = root->child; child != nullptr; child = child->next)
-      {
-        if (!cJSON_IsObject(child))
-          continue;
-        cJSON *vItem = cJSON_GetObjectItemCaseSensitive(child, "v");
-        cJSON *baseItem = cJSON_GetObjectItemCaseSensitive(child, "base_url");
-        cJSON *roomItem = cJSON_GetObjectItemCaseSensitive(child, "room_id");
-        cJSON *tokItem = cJSON_GetObjectItemCaseSensitive(child, "token");
-
-        if (cJSON_IsNumber(vItem) && vItem->valuedouble == 1.0 &&
-            cJSON_IsString(baseItem) && baseItem->valuestring && baseItem->valuestring[0] != '\0' &&
-            cJSON_IsString(roomItem) && roomItem->valuestring && roomItem->valuestring[0] != '\0' &&
-            cJSON_IsString(tokItem) && tokItem->valuestring && tokItem->valuestring[0] != '\0')
-        {
-          matchCount++;
-          matchedObj = child;
-        }
-      }
-
-      if (matchCount == 1 && matchedObj != nullptr)
-      {
-        const char *baseStr = cJSON_GetObjectItemCaseSensitive(matchedObj, "base_url")->valuestring;
-        const char *roomStr = cJSON_GetObjectItemCaseSensitive(matchedObj, "room_id")->valuestring;
-        const char *tokStr = cJSON_GetObjectItemCaseSensitive(matchedObj, "token")->valuestring;
-
-        if (isAllowedBaseUrl(baseStr, allowedOrigin) &&
-            strlen(baseStr) < sizeof(out.baseUrl) &&
-            strlen(roomStr) < sizeof(out.roomId) &&
-            strlen(tokStr) < sizeof(out.token))
-        {
-          strlcpy(out.baseUrl, baseStr, sizeof(out.baseUrl));
-          strlcpy(out.roomId, roomStr, sizeof(out.roomId));
-          strlcpy(out.token, tokStr, sizeof(out.token));
-          valid = true;
-
-          // Optional sibling Wi-Fi credentials (supports "SSID"/"ssid" + "wifipass"/"pass"/"password" or nested "wifi")
-          cJSON *wifiObj = cJSON_GetObjectItemCaseSensitive(root, "wifi");
-          cJSON *ssidItem = cJSON_GetObjectItemCaseSensitive(root, "SSID");
-          if (!cJSON_IsString(ssidItem))
-            ssidItem = cJSON_GetObjectItemCaseSensitive(root, "ssid");
-          if (!cJSON_IsString(ssidItem) && cJSON_IsObject(wifiObj))
-          {
-            ssidItem = cJSON_GetObjectItemCaseSensitive(wifiObj, "SSID");
-            if (!cJSON_IsString(ssidItem))
-              ssidItem = cJSON_GetObjectItemCaseSensitive(wifiObj, "ssid");
-          }
-
-          cJSON *passItem = cJSON_GetObjectItemCaseSensitive(root, "wifipass");
-          if (!cJSON_IsString(passItem))
-            passItem = cJSON_GetObjectItemCaseSensitive(root, "pass");
-          if (!cJSON_IsString(passItem))
-            passItem = cJSON_GetObjectItemCaseSensitive(root, "password");
-          if (!cJSON_IsString(passItem) && cJSON_IsObject(wifiObj))
-          {
-            passItem = cJSON_GetObjectItemCaseSensitive(wifiObj, "wifipass");
-            if (!cJSON_IsString(passItem))
-              passItem = cJSON_GetObjectItemCaseSensitive(wifiObj, "pass");
-            if (!cJSON_IsString(passItem))
-              passItem = cJSON_GetObjectItemCaseSensitive(wifiObj, "password");
-          }
-
-          if (cJSON_IsString(ssidItem) && ssidItem->valuestring && ssidItem->valuestring[0] != '\0')
-          {
-            const char *passStr = (cJSON_IsString(passItem) && passItem->valuestring) ? passItem->valuestring : "";
-            if (strlen(ssidItem->valuestring) < sizeof(out.wifiSsid) && strlen(passStr) < sizeof(out.wifiPass))
-            {
-              out.hasWifi = true;
-              strlcpy(out.wifiSsid, ssidItem->valuestring, sizeof(out.wifiSsid));
-              strlcpy(out.wifiPass, passStr, sizeof(out.wifiPass));
-            }
-          }
-
-          // Optional sibling device settings
-          cJSON *ntpItem = cJSON_GetObjectItemCaseSensitive(root, "ntp");
-          if (cJSON_IsString(ntpItem) && hasValidNtpHost(ntpItem->valuestring))
-          {
-            out.hasNtp = true;
-            strlcpy(out.ntpServer, ntpItem->valuestring, sizeof(out.ntpServer));
-          }
-
-          cJSON *flashItem = cJSON_GetObjectItemCaseSensitive(root, "flash");
-          if (cJSON_IsNumber(flashItem))
-          {
-            long fv = llround(flashItem->valuedouble);
-            if (fv < 0)
-              fv = 0;
-            if (fv > 255)
-              fv = 255;
-            out.hasFlash = true;
-            out.flashDuty = (uint8_t)fv;
-          }
-
-          int8_t flagVal = -1;
-          if (parseOptionalBoolOrZeroOne(cJSON_GetObjectItemCaseSensitive(root, "vflip"), flagVal))
-          {
-            out.hasVflip = true;
-            out.vflip = flagVal;
-          }
-          if (parseOptionalBoolOrZeroOne(cJSON_GetObjectItemCaseSensitive(root, "hmirror"), flagVal))
-          {
-            out.hasHmirror = true;
-            out.hmirror = flagVal;
-          }
-
-          cJSON *cdItem = cJSON_GetObjectItemCaseSensitive(root, "cd");
-          if (!cJSON_IsNumber(cdItem))
-            cdItem = cJSON_GetObjectItemCaseSensitive(root, "debounce_ms");
-          if (cJSON_IsNumber(cdItem))
-          {
-            long cd = llround(cdItem->valuedouble);
-            if (cd < 500)
-              cd = 500;
-            if (cd > 30000)
-              cd = 30000;
-            out.hasDebounce = true;
-            out.debounceMs = (uint32_t)cd;
-          }
-        }
-      }
-    }
-
-    cJSON_Delete(root);
-    return valid;
   }
 
   static bool mountQueueStorage()
@@ -1208,8 +1032,7 @@ namespace
     prevWifiConfigured = gWifiConfigured;
     // Core 0 is the sole pending-file writer. A setup QR stops new captures.
     requireSameRoom = gQueuedCount > 0 || uxQueueMessagesWaiting(gCaptureQueue) > 0;
-    if (!queueAllowsSetup(requireSameRoom, gCfg.baseUrl, gCfg.roomId, cand.baseUrl,
-                          cand.isClaimCode ? "" : cand.roomId))
+    if (!queueAllowsSetup(requireSameRoom, gCfg.baseUrl, gCfg.roomId, cand.baseUrl))
     {
       gSetupInProgress = false;
       xSemaphoreGive(gStateMutex);
@@ -1250,7 +1073,7 @@ namespace
       }
       wasConnected = true;
       emitLog("Wi-Fi connected | IP=%s | RSSI=%d", WiFi.localIP().toString().c_str(), WiFi.RSSI());
-      startSntpSync(cand.hasNtp ? cand.ntpServer : gCfg.ntpServer);
+      startSntpSync(gCfg.ntpServer);
     }
     else if (WiFi.status() != WL_CONNECTED)
     {
@@ -1269,183 +1092,164 @@ namespace
         return;
       }
       wasConnected = true;
-      startSntpSync(cand.hasNtp ? cand.ntpServer : gCfg.ntpServer);
+      startSntpSync(gCfg.ntpServer);
     }
 
     char url[224];
+    char roomId[65] = {};
     char roomLabel[65] = {};
-    if (cand.isClaimCode)
+    char token[256] = {};
+    bool hasNtp = false;
+    char ntpServer[65] = {};
+    bool hasFlash = false;
+    uint8_t flashDuty = 12;
+    bool hasVflip = false;
+    int8_t vflip = -1;
+    bool hasHmirror = false;
+    int8_t hmirror = -1;
+    bool hasDebounce = false;
+    uint32_t debounceMs = DUPLICATE_DEBOUNCE_MS;
+
+    snprintf(url, sizeof(url), "%s/claim", cand.baseUrl);
+    cJSON *reqObj = cJSON_CreateObject();
+    if (!reqObj)
     {
-      snprintf(url, sizeof(url), "%s/claim", cand.baseUrl);
-      cJSON *reqObj = cJSON_CreateObject();
-      if (!reqObj)
-      {
-        xSemaphoreTake(gStateMutex, portMAX_DELAY);
-        gSetupInProgress = false;
-        xSemaphoreGive(gStateMutex);
-        return;
-      }
-      cJSON_AddStringToObject(reqObj, "code", cand.claimCode);
-      if (requireSameRoom && currentRoomId[0] != '\0')
-        cJSON_AddStringToObject(reqObj, "expected_room_id", currentRoomId);
-      char *reqStr = cJSON_PrintUnformatted(reqObj);
-      cJSON_Delete(reqObj);
-      if (!reqStr)
-      {
-        xSemaphoreTake(gStateMutex, portMAX_DELAY);
-        gSetupInProgress = false;
-        xSemaphoreGive(gStateMutex);
-        return;
-      }
-      int status = performHttpsRequest(url, nullptr, true, reqStr, gHttpResp);
-      cJSON_free(reqStr);
+      xSemaphoreTake(gStateMutex, portMAX_DELAY);
+      gSetupInProgress = false;
+      xSemaphoreGive(gStateMutex);
+      return;
+    }
+    cJSON_AddStringToObject(reqObj, "code", cand.claimCode);
+    if (requireSameRoom && currentRoomId[0] != '\0')
+      cJSON_AddStringToObject(reqObj, "expected_room_id", currentRoomId);
+    char *reqStr = cJSON_PrintUnformatted(reqObj);
+    cJSON_Delete(reqObj);
+    if (!reqStr)
+    {
+      xSemaphoreTake(gStateMutex, portMAX_DELAY);
+      gSetupInProgress = false;
+      xSemaphoreGive(gStateMutex);
+      return;
+    }
+    int status = performHttpsRequest(url, nullptr, true, reqStr, gHttpResp);
+    cJSON_free(reqStr);
 
-      if (status != 200)
-      {
-        char code[40];
-        parseErrorCode(gHttpResp.body, code);
-        emitLog("SETUP claim failed: HTTP %d (%s)", status, code[0] ? code : "net_err");
-        if (status == 409 && strcmp(code, "room_mismatch") == 0)
-          emitStatus("SETUP ROOM MISMATCH");
-        else
-          emitStatus("SETUP FAILED HTTP %d", status);
-        xSemaphoreTake(gStateMutex, portMAX_DELAY);
-        gSetupInProgress = false;
-        xSemaphoreGive(gStateMutex);
-        return;
-      }
-
-      cJSON *root = cJSON_Parse(gHttpResp.body);
-      if (!root || !cJSON_IsObject(root))
-      {
-        if (root)
-          cJSON_Delete(root);
-        emitLog("SETUP claim failed: invalid JSON");
-        emitStatus("SETUP FAILED");
-        xSemaphoreTake(gStateMutex, portMAX_DELAY);
-        gSetupInProgress = false;
-        xSemaphoreGive(gStateMutex);
-        return;
-      }
-
-      cJSON *tokItem = cJSON_GetObjectItemCaseSensitive(root, "token");
-      cJSON *roomObj = cJSON_GetObjectItemCaseSensitive(root, "room");
-      cJSON *roomIdItem = roomObj ? cJSON_GetObjectItemCaseSensitive(roomObj, "id") : nullptr;
-      if (!cJSON_IsString(tokItem) || !tokItem->valuestring || tokItem->valuestring[0] == '\0' ||
-          strlen(tokItem->valuestring) >= sizeof(cand.token) ||
-          !cJSON_IsString(roomIdItem) || !roomIdItem->valuestring || roomIdItem->valuestring[0] == '\0' ||
-          strlen(roomIdItem->valuestring) >= sizeof(cand.roomId))
-      {
-        cJSON_Delete(root);
-        emitLog("SETUP claim failed: missing token or room.id");
-        emitStatus("SETUP FAILED");
-        xSemaphoreTake(gStateMutex, portMAX_DELAY);
-        gSetupInProgress = false;
-        xSemaphoreGive(gStateMutex);
-        return;
-      }
-
-      strlcpy(cand.token, tokItem->valuestring, sizeof(cand.token));
-      strlcpy(cand.roomId, roomIdItem->valuestring, sizeof(cand.roomId));
-
-      if (requireSameRoom && currentRoomId[0] != '\0' && strcmp(cand.roomId, currentRoomId) != 0)
-      {
-        cJSON_Delete(root);
-        emitLog("SETUP claim failed: room_id mismatch");
+    if (status != 200)
+    {
+      char code[40];
+      parseErrorCode(gHttpResp.body, code);
+      emitLog("SETUP claim failed: HTTP %d (%s)", status, code[0] ? code : "net_err");
+      if (status == 409 && strcmp(code, "room_mismatch") == 0)
         emitStatus("SETUP ROOM MISMATCH");
-        xSemaphoreTake(gStateMutex, portMAX_DELAY);
-        gSetupInProgress = false;
-        xSemaphoreGive(gStateMutex);
-        return;
-      }
+      else
+        emitStatus("SETUP FAILED HTTP %d", status);
+      xSemaphoreTake(gStateMutex, portMAX_DELAY);
+      gSetupInProgress = false;
+      xSemaphoreGive(gStateMutex);
+      return;
+    }
 
-      cJSON *cfgObj = cJSON_GetObjectItemCaseSensitive(root, "config");
-      if (cJSON_IsObject(cfgObj))
-      {
-        cJSON *ntpItem = cJSON_GetObjectItemCaseSensitive(cfgObj, "ntp");
-        if (cJSON_IsString(ntpItem) && hasValidNtpHost(ntpItem->valuestring))
-        {
-          cand.hasNtp = true;
-          strlcpy(cand.ntpServer, ntpItem->valuestring, sizeof(cand.ntpServer));
-        }
-        cJSON *flashItem = cJSON_GetObjectItemCaseSensitive(cfgObj, "flash");
-        if (cJSON_IsNumber(flashItem))
-        {
-          long fv = llround(flashItem->valuedouble);
-          if (fv < 0)
-            fv = 0;
-          if (fv > 255)
-            fv = 255;
-          cand.hasFlash = true;
-          cand.flashDuty = (uint8_t)fv;
-        }
-        int8_t flagVal = -1;
-        if (parseOptionalBoolOrZeroOne(cJSON_GetObjectItemCaseSensitive(cfgObj, "vflip"), flagVal))
-        {
-          cand.hasVflip = true;
-          cand.vflip = flagVal;
-        }
-        if (parseOptionalBoolOrZeroOne(cJSON_GetObjectItemCaseSensitive(cfgObj, "hmirror"), flagVal))
-        {
-          cand.hasHmirror = true;
-          cand.hmirror = flagVal;
-        }
-        cJSON *cdItem = cJSON_GetObjectItemCaseSensitive(cfgObj, "cd");
-        if (!cJSON_IsNumber(cdItem))
-          cdItem = cJSON_GetObjectItemCaseSensitive(cfgObj, "debounce_ms");
-        if (cJSON_IsNumber(cdItem))
-        {
-          long cd = llround(cdItem->valuedouble);
-          if (cd < 500)
-            cd = 500;
-          if (cd > 30000)
-            cd = 30000;
-          cand.hasDebounce = true;
-          cand.debounceMs = (uint32_t)cd;
-        }
-      }
+    cJSON *root = cJSON_Parse(gHttpResp.body);
+    if (!root || !cJSON_IsObject(root))
+    {
+      if (root)
+        cJSON_Delete(root);
+      emitLog("SETUP claim failed: invalid JSON");
+      emitStatus("SETUP FAILED");
+      xSemaphoreTake(gStateMutex, portMAX_DELAY);
+      gSetupInProgress = false;
+      xSemaphoreGive(gStateMutex);
+      return;
+    }
+
+    cJSON *tokItem = cJSON_GetObjectItemCaseSensitive(root, "token");
+    cJSON *roomObj = cJSON_GetObjectItemCaseSensitive(root, "room");
+    cJSON *roomIdItem = roomObj ? cJSON_GetObjectItemCaseSensitive(roomObj, "id") : nullptr;
+    if (!cJSON_IsString(tokItem) || !tokItem->valuestring || tokItem->valuestring[0] == '\0' ||
+        strlen(tokItem->valuestring) >= sizeof(token) ||
+        !cJSON_IsString(roomIdItem) || !roomIdItem->valuestring || roomIdItem->valuestring[0] == '\0' ||
+        strlen(roomIdItem->valuestring) >= sizeof(roomId))
+    {
       cJSON_Delete(root);
+      emitLog("SETUP claim failed: missing token or room.id");
+      emitStatus("SETUP FAILED");
+      xSemaphoreTake(gStateMutex, portMAX_DELAY);
+      gSetupInProgress = false;
+      xSemaphoreGive(gStateMutex);
+      return;
+    }
 
-      if (!applySessionJson(gHttpResp.body, cand.roomId, roomLabel))
+    strlcpy(token, tokItem->valuestring, sizeof(token));
+    strlcpy(roomId, roomIdItem->valuestring, sizeof(roomId));
+
+    if (requireSameRoom && currentRoomId[0] != '\0' && strcmp(roomId, currentRoomId) != 0)
+    {
+      cJSON_Delete(root);
+      emitLog("SETUP claim failed: room_id mismatch");
+      emitStatus("SETUP ROOM MISMATCH");
+      xSemaphoreTake(gStateMutex, portMAX_DELAY);
+      gSetupInProgress = false;
+      xSemaphoreGive(gStateMutex);
+      return;
+    }
+
+    cJSON *cfgObj = cJSON_GetObjectItemCaseSensitive(root, "config");
+    if (cJSON_IsObject(cfgObj))
+    {
+      cJSON *ntpItem = cJSON_GetObjectItemCaseSensitive(cfgObj, "ntp");
+      if (cJSON_IsString(ntpItem) && hasValidNtpHost(ntpItem->valuestring))
       {
-        emitLog("SETUP claim failed: bad session payload");
-        emitStatus("SETUP ROOM MISMATCH");
-        xSemaphoreTake(gStateMutex, portMAX_DELAY);
-        gSetupInProgress = false;
-        xSemaphoreGive(gStateMutex);
-        return;
+        hasNtp = true;
+        strlcpy(ntpServer, ntpItem->valuestring, sizeof(ntpServer));
       }
-      if (cand.hasNtp && wasConnected)
+      cJSON *flashItem = cJSON_GetObjectItemCaseSensitive(cfgObj, "flash");
+      if (cJSON_IsNumber(flashItem))
       {
-        startSntpSync(cand.ntpServer);
+        long fv = llround(flashItem->valuedouble);
+        if (fv < 0)
+          fv = 0;
+        if (fv > 255)
+          fv = 255;
+        hasFlash = true;
+        flashDuty = (uint8_t)fv;
+      }
+      int8_t flagVal = -1;
+      if (parseOptionalBoolOrZeroOne(cJSON_GetObjectItemCaseSensitive(cfgObj, "vflip"), flagVal))
+      {
+        hasVflip = true;
+        vflip = flagVal;
+      }
+      if (parseOptionalBoolOrZeroOne(cJSON_GetObjectItemCaseSensitive(cfgObj, "hmirror"), flagVal))
+      {
+        hasHmirror = true;
+        hmirror = flagVal;
+      }
+      cJSON *cdItem = cJSON_GetObjectItemCaseSensitive(cfgObj, "cd");
+      if (cJSON_IsNumber(cdItem))
+      {
+        long cd = llround(cdItem->valuedouble);
+        if (cd < 500)
+          cd = 500;
+        if (cd > 30000)
+          cd = 30000;
+        hasDebounce = true;
+        debounceMs = (uint32_t)cd;
       }
     }
-    else
+    cJSON_Delete(root);
+
+    if (!applySessionJson(gHttpResp.body, roomId, roomLabel))
     {
-      snprintf(url, sizeof(url), "%s/session", cand.baseUrl);
-
-      int status = performHttpsRequest(url, cand.token, false, nullptr, gHttpResp);
-      if (status != 200)
-      {
-        char code[40];
-        parseErrorCode(gHttpResp.body, code);
-        emitLog("SETUP verify failed: HTTP %d (%s)", status, code[0] ? code : "net_err");
-        emitStatus("SETUP FAILED HTTP %d", status);
-        xSemaphoreTake(gStateMutex, portMAX_DELAY);
-        gSetupInProgress = false;
-        xSemaphoreGive(gStateMutex);
-        return;
-      }
-
-      if (!applySessionJson(gHttpResp.body, cand.roomId, roomLabel))
-      {
-        emitLog("SETUP verify failed: room.id mismatch or bad JSON");
-        emitStatus("SETUP ROOM MISMATCH");
-        xSemaphoreTake(gStateMutex, portMAX_DELAY);
-        gSetupInProgress = false;
-        xSemaphoreGive(gStateMutex);
-        return;
-      }
+      emitLog("SETUP claim failed: bad session payload");
+      emitStatus("SETUP ROOM MISMATCH");
+      xSemaphoreTake(gStateMutex, portMAX_DELAY);
+      gSetupInProgress = false;
+      xSemaphoreGive(gStateMutex);
+      return;
+    }
+    if (hasNtp && wasConnected)
+    {
+      startSntpSync(ntpServer);
     }
 
     xSemaphoreTake(gStateMutex, portMAX_DELAY);
@@ -1456,21 +1260,21 @@ namespace
       gWifiConfigured = true;
       gWifiReconnectRequested = false;
     }
-    if (cand.hasNtp)
-      strlcpy(gCfg.ntpServer, cand.ntpServer, sizeof(gCfg.ntpServer));
-    if (cand.hasFlash)
-      gCfg.flashDuty = cand.flashDuty;
-    if (cand.hasVflip)
-      gCfg.vflip = cand.vflip;
-    if (cand.hasHmirror)
-      gCfg.hmirror = cand.hmirror;
-    if (cand.hasDebounce)
-      gCfg.debounceMs = cand.debounceMs;
+    if (hasNtp)
+      strlcpy(gCfg.ntpServer, ntpServer, sizeof(gCfg.ntpServer));
+    if (hasFlash)
+      gCfg.flashDuty = flashDuty;
+    if (hasVflip)
+      gCfg.vflip = vflip;
+    if (hasHmirror)
+      gCfg.hmirror = hmirror;
+    if (hasDebounce)
+      gCfg.debounceMs = debounceMs;
 
     strlcpy(gCfg.baseUrl, cand.baseUrl, sizeof(gCfg.baseUrl));
-    strlcpy(gCfg.roomId, cand.roomId, sizeof(gCfg.roomId));
+    strlcpy(gCfg.roomId, roomId, sizeof(gCfg.roomId));
     strlcpy(gCfg.roomLabel, roomLabel, sizeof(gCfg.roomLabel));
-    strlcpy(gCfg.token, cand.token, sizeof(gCfg.token));
+    strlcpy(gCfg.token, token, sizeof(gCfg.token));
     // Persist ownership before admitting any captures for this room.
     if (!saveProvisionToNvs(gCfg))
     {
@@ -1494,7 +1298,7 @@ namespace
       gDevCfgFn(copy.flashDuty, copy.vflip, copy.hmirror);
     if (gLedAckFn)
       gLedAckFn();
-    emitLog("Provisioned room: %s", roomLabel[0] ? roomLabel : cand.roomId);
+    emitLog("Provisioned room: %s", roomLabel[0] ? roomLabel : roomId);
     emitStatus("PROVISIONED %s", roomLabel[0] ? roomLabel : "OK");
   }
 
@@ -1621,9 +1425,12 @@ namespace
     applyServerClock(root);
     maybeHandleRemoteReviewClear(root);
 
-    // Retry budgets follow retained events when the queue is compacted.
-    static uint8_t clockAttempts[BATCH_FLUSH_MAX] = {};
-    uint8_t remainingAttempts[BATCH_FLUSH_MAX] = {};
+    // Prune retry budgets for any events no longer in the current head batch.
+    const char *batchIds[BATCH_FLUSH_MAX] = {};
+    for (size_t i = 0; i < count; ++i) batchIds[i] = batch[i].eventId;
+    gClockRetries.retainOnly(batchIds, count);
+
+    const char *retainedIds[BATCH_FLUSH_MAX] = {};
     bool removeMask[BATCH_FLUSH_MAX] = {};
     bool resync = false;
     size_t retained = 0, accepted = 0, reviewed = 0, rejected = 0;
@@ -1654,9 +1461,8 @@ namespace
         emitStatus("REJECT %s", value);
         break;
       case ScanAction::SyncClock:
-        if (clockAttempts[i] < 2)
+        if (gClockRetries.recordAttempt(batch[i].eventId))
         {
-          ++clockAttempts[i];
           resync = true;
           break;
         }
@@ -1674,7 +1480,7 @@ namespace
       case ScanAction::Retry:
         break;
       }
-      if (!removeMask[i]) remainingAttempts[retained++] = clockAttempts[i];
+      if (!removeMask[i]) retainedIds[retained++] = batch[i].eventId;
     }
     cJSON_Delete(root);
 
@@ -1684,7 +1490,7 @@ namespace
       retryUpload(status);
       return;
     }
-    memcpy(clockAttempts, remainingAttempts, sizeof(clockAttempts));
+    gClockRetries.retainOnly(retainedIds, retained);
     if (accepted && gLedAckFn) gLedAckFn();
     if (count > 1)
       emitStatus("BATCH OK %u REJECT %u REVIEW %u RETRY %u", (unsigned)accepted,
@@ -2106,10 +1912,9 @@ void lopqrOnQrDecoded(const char *rawText, size_t rawLen)
     gHasPendingSetup = true;
     xSemaphoreGive(gStateMutex);
     refreshLedState(WiFi.status() == WL_CONNECTED);
-    emitLog("Setup QR accepted (%s), %s...",
-            cand.hasWifi ? "with Wi-Fi" : "saved Wi-Fi",
-            cand.isClaimCode ? "claiming via POST /claim" : "verifying with GET /session");
-    emitStatus(cand.isClaimCode ? "CLAIMING ROOM..." : "VERIFYING ROOM...");
+    emitLog("Setup QR accepted (%s), claiming via POST /claim...",
+            cand.hasWifi ? "with Wi-Fi" : "saved Wi-Fi");
+    emitStatus("CLAIMING ROOM...");
     return;
   }
 
@@ -2283,7 +2088,10 @@ bool lopqrClearPendingQueue()
   const bool tmpRemoved = remove(QUEUE_TMP_PATH) == 0 || errno == ENOENT;
   const bool cleared = qRemoved && tmpRemoved;
   if (cleared)
+  {
     gQueuedCount = 0;
+    gClockRetries.clear();
+  }
   xSemaphoreGive(gFsMutex);
 
   if (!cleared)

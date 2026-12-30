@@ -52,7 +52,7 @@ bool lopqrIsSetupMode();
 
 /**
  * Handle a decoded QR payload from Core 1.
- * In Setup Mode, validates the setup QR envelope and queues it for room/token verification (GET /session).
+ * In Setup Mode, validates the LQR1 quick-pairing QR and queues it for POST /claim.
  * In scanning mode, extracts/validates the MSSV and queues a room-bound attendance event for flash persistence
  * (server matches room + timestamp + MSSV against scheduled classes; no local session gating).
  */
