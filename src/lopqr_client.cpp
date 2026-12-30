@@ -136,6 +136,7 @@ namespace
   static ProvisionConfig gCfg = {};
   static bool gProvisioned = false;
   static bool gTokenInvalid = false;
+  static bool gStorageFault = false;
   static bool gClockSynced = false;
   static bool gSntpStarted = false;
   static bool gSntpSynced = false;
@@ -179,7 +180,11 @@ namespace
     }
 
     LopqrLedState next = LOPQR_LED_READY;
-    if (setupBusy)
+    if (gStorageFault)
+    {
+      next = LOPQR_LED_STORAGE_FAULT;
+    }
+    else if (setupBusy)
     {
       next = LOPQR_LED_PENDING;
     }
@@ -1542,7 +1547,7 @@ namespace
 
     char code[40];
     parseErrorCode(gHttpResp.body, code);
-    if (status == 401 && strcmp(code, "invalid_token") == 0)
+    if (status == 401)
     {
       enterInvalidTokenSetupMode();
     }
@@ -1893,16 +1898,23 @@ bool lopqrInit(LopqrLogFn logFn, LopqrStatusFn statusFn, LopqrLedFn ledAckFn,
 
   if (!mountQueueStorage())
   {
-    emitLog("LittleFS mount failed!");
+    gStorageFault = true;
+    gLedState = (uint8_t)LOPQR_LED_STORAGE_FAULT;
+    emitLog("LittleFS mount failed! Send FORMAT:STORAGE CONFIRM to format, or REBOOT.");
+    emitStatus("STORAGE FAULT");
     return false;
   }
 
   remove(QUEUE_TMP_PATH);
   if (!countQueue(QUEUE_PATH, gQueuedCount) || !countQueue(REVIEW_PATH, gReviewCount))
   {
-    emitLog("Cannot read the pending or review queue");
+    gStorageFault = true;
+    gLedState = (uint8_t)LOPQR_LED_STORAGE_FAULT;
+    emitLog("Cannot read the pending or review queue! Send FORMAT:STORAGE CONFIRM to format, or REBOOT.");
+    emitStatus("QUEUE READ FAULT");
     return false;
   }
+  gStorageFault = false;
 
   Preferences prefs;
   if (prefs.begin(NVS_NAMESPACE, true))
@@ -2207,18 +2219,34 @@ void lopqrSetAllowedOrigin(const char *origin)
 
 void lopqrClearProvisioning()
 {
-  if (!gStateMutex)
+  if (!gStateMutex || !gFsMutex)
     return;
+
+  uint32_t pending = 0;
+  uint32_t rev = 0;
+  getQueueTelemetryCounts(pending, rev);
+  const bool keepOwner = pending > 0;
+
   Preferences prefs;
   if (prefs.begin(NVS_NAMESPACE, false))
   {
-    // Preserve the pending queue owner across token clearing and reset.
+    // Preserve the pending queue owner across token clearing when scans remain.
+    if (!keepOwner)
+    {
+      prefs.remove("base_url");
+      prefs.remove("room_id");
+    }
     prefs.remove("room_label");
     prefs.remove("token");
     prefs.end();
   }
 
   xSemaphoreTake(gStateMutex, portMAX_DELAY);
+  if (!keepOwner)
+  {
+    gCfg.baseUrl[0] = '\0';
+    gCfg.roomId[0] = '\0';
+  }
   gCfg.roomLabel[0] = '\0';
   gCfg.token[0] = '\0';
   gProvisioned = false;
@@ -2229,9 +2257,99 @@ void lopqrClearProvisioning()
   gSetupEnteredMs = millis();
   xSemaphoreGive(gStateMutex);
 
-  emitLog("Room provisioning cleared -> entering SETUP mode");
+  if (keepOwner)
+  {
+    emitLog("Token cleared (%lu pending scans remain locked to original room/server; drain or run CLEAR:QUEUE CONFIRM)",
+            (unsigned long)pending);
+  }
+  else
+  {
+    emitLog("Room provisioning cleared -> entering SETUP mode");
+  }
   emitStatus("SETUP MODE: SCAN ROOM QR");
   refreshLedState(WiFi.status() == WL_CONNECTED);
+}
+
+bool lopqrClearPendingQueue()
+{
+  if (gStorageFault || !gFsMutex || !gStateMutex || !gCaptureQueue)
+    return false;
+
+  ScanEvent discarded = {};
+  while (xQueueReceive(gCaptureQueue, &discarded, 0) == pdTRUE) {}
+
+  xSemaphoreTake(gFsMutex, portMAX_DELAY);
+  const bool qRemoved = remove(QUEUE_PATH) == 0 || errno == ENOENT;
+  const bool tmpRemoved = remove(QUEUE_TMP_PATH) == 0 || errno == ENOENT;
+  const bool cleared = qRemoved && tmpRemoved;
+  if (cleared)
+    gQueuedCount = 0;
+  xSemaphoreGive(gFsMutex);
+
+  if (!cleared)
+  {
+    emitStatus("QUEUE CLEAR FAILED");
+    return false;
+  }
+
+  bool clearOwner = false;
+  xSemaphoreTake(gStateMutex, portMAX_DELAY);
+  if (!gProvisioned)
+  {
+    gCfg.baseUrl[0] = '\0';
+    gCfg.roomId[0] = '\0';
+    clearOwner = true;
+  }
+  gForceSessionRefresh = true;
+  gRetryAttempt = 0;
+  gNextRetryAtMs = 0;
+  xSemaphoreGive(gStateMutex);
+
+  if (clearOwner)
+  {
+    Preferences prefs;
+    if (prefs.begin(NVS_NAMESPACE, false))
+    {
+      prefs.remove("base_url");
+      prefs.remove("room_id");
+      prefs.end();
+    }
+  }
+
+  emitLog("Pending queue permanently cleared");
+  emitStatus("PENDING QUEUE CLEARED");
+  refreshLedState(WiFi.status() == WL_CONNECTED);
+  return true;
+}
+
+bool lopqrFormatStorage()
+{
+  if (!gFsMutex)
+    return false;
+  xSemaphoreTake(gFsMutex, portMAX_DELAY);
+  LittleFS.end();
+  bool ok = LittleFS.format() && LittleFS.begin(false);
+  if (ok)
+  {
+    gQueuedCount = 0;
+    gReviewCount = 0;
+  }
+  xSemaphoreGive(gFsMutex);
+
+  if (!ok)
+  {
+    emitLog("LittleFS format failed!");
+    emitStatus("FORMAT FAILED");
+    return false;
+  }
+  emitLog("LittleFS formatted cleanly. Send REBOOT to resume normal operation.");
+  emitStatus("STORAGE FORMATTED - REBOOT");
+  return true;
+}
+
+bool lopqrHasStorageFault()
+{
+  return gStorageFault;
 }
 
 bool lopqrClearReviewQueue()
@@ -2302,6 +2420,13 @@ void lopqrRequestFlush()
 
 void lopqrLogStatus()
 {
+  if (gStorageFault)
+  {
+    emitLog("STATUS | STORAGE_FAULT (scanning disabled) | Send FORMAT:STORAGE CONFIRM or REBOOT | intFree=%u maxBlk=%u",
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    return;
+  }
   if (!gStateMutex)
     return;
   bool wifiUp = (WiFi.status() == WL_CONNECTED);

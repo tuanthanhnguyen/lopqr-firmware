@@ -15,7 +15,8 @@ enum LopqrLedState : uint8_t
   LOPQR_LED_CLOCK_WAIT,       // Provisioned, Wi-Fi connected, waiting for clock sync
   LOPQR_LED_OFFLINE,          // Provisioned, Wi-Fi disconnected
   LOPQR_LED_SETUP,            // Setup mode (unprovisioned or manual SETUP)
-  LOPQR_LED_TOKEN_INVALID     // Auth error (401 invalid_token) — waiting for room Setup QR
+  LOPQR_LED_TOKEN_INVALID,    // Auth error (401 invalid_token) — waiting for room Setup QR
+  LOPQR_LED_STORAGE_FAULT     // Storage mount or queue read failure — scanning disabled until recovered
 };
 
 /**
@@ -71,9 +72,24 @@ void lopqrSetWifi(const char *ssid, const char *pass);
 void lopqrSetAllowedOrigin(const char *origin);
 
 /**
- * Clear the token while retaining Wi-Fi and the room identity for pending scans.
+ * Clear the token while retaining Wi-Fi and (when pending scans exist) the room identity.
  */
 void lopqrClearProvisioning();
+
+/**
+ * Permanently discard all pending scans in RAM and /queue.jsonl (operator escape hatch).
+ */
+bool lopqrClearPendingQueue();
+
+/**
+ * Format LittleFS storage after an explicit operator confirmation (recovery from storage fault).
+ */
+bool lopqrFormatStorage();
+
+/**
+ * Returns true if storage/queue initialization failed and scanning is halted.
+ */
+bool lopqrHasStorageFault();
 
 /**
  * Clear quarantined events in /review.jsonl and trigger a telemetry sync.
