@@ -210,6 +210,13 @@ static void ledAnimCb(TimerHandle_t)
     level = (t < 75 || (t >= 150 && t < 225) || (t >= 300 && t < 375)) ? 255 : 0;
     break;
   }
+
+  case LOPQR_LED_STORAGE_FAULT:
+  {
+    // Storage/queue fault: continuous rapid 5 Hz blink (scanning halted)
+    level = ((nowMs % 200) < 100) ? 255 : 0;
+    break;
+  }
   }
 
   applyStatusLedLevel(level);
@@ -330,9 +337,37 @@ static bool ensureQuircSize(int w, int h)
 
 static void handleCommandLine(const char *line)
 {
-  if (strcmp(line, "HELP") == 0)
+  if (strcmp(line, "REBOOT") == 0)
   {
-    sendLog("Commands: STATUS | FLUSH | PING | PROF[:ON|:OFF] | SETUP | SETUP:OFF | WIFI:<ssid>|<pass> | ORIGIN:<url> | CLEAR:PROV | SHOW:REVIEW | CLEAR:REVIEW | REBOOT");
+    sendLog("Rebooting...");
+    xSemaphoreTake(serialMutex, portMAX_DELAY);
+    Serial.flush();
+    xSemaphoreGive(serialMutex);
+    delay(50);
+    ESP.restart();
+  }
+  else if (strcmp(line, "STATUS") == 0)
+  {
+    lopqrLogStatus();
+  }
+  else if (strcmp(line, "FORMAT:STORAGE") == 0)
+  {
+    sendLog("WARN: FORMAT:STORAGE erases all queued/review scans. Send 'FORMAT:STORAGE CONFIRM' to proceed.");
+  }
+  else if (strcmp(line, "FORMAT:STORAGE CONFIRM") == 0)
+  {
+    lopqrFormatStorage();
+  }
+  else if (lopqrHasStorageFault())
+  {
+    if (strcmp(line, "HELP") == 0)
+      sendLog("Storage fault recovery commands: STATUS | FORMAT:STORAGE CONFIRM | REBOOT");
+    else
+      sendLog("Storage fault active; only STATUS, FORMAT:STORAGE CONFIRM, and REBOOT are available.");
+  }
+  else if (strcmp(line, "HELP") == 0)
+  {
+    sendLog("Commands: STATUS | FLUSH | PING | PROF[:ON|:OFF] | SETUP | SETUP:OFF | WIFI:<ssid>|<pass> | ORIGIN:<url> | CLEAR:PROV | CLEAR:QUEUE CONFIRM | SHOW:REVIEW | CLEAR:REVIEW | FORMAT:STORAGE CONFIRM | REBOOT");
   }
   else if (strcmp(line, "PING") == 0)
   {
@@ -352,10 +387,6 @@ static void handleCommandLine(const char *line)
   {
     profEnabled = false;
     sendLog("PROF logs OFF");
-  }
-  else if (strcmp(line, "STATUS") == 0)
-  {
-    lopqrLogStatus();
   }
   else if (strcmp(line, "FLUSH") == 0)
   {
@@ -397,6 +428,14 @@ static void handleCommandLine(const char *line)
   {
     lopqrClearProvisioning();
   }
+  else if (strcmp(line, "CLEAR:QUEUE") == 0)
+  {
+    sendLog("WARN: CLEAR:QUEUE permanently discards pending attendance scans. Send 'CLEAR:QUEUE CONFIRM' to proceed.");
+  }
+  else if (strcmp(line, "CLEAR:QUEUE CONFIRM") == 0)
+  {
+    lopqrClearPendingQueue();
+  }
   else if (strcmp(line, "SHOW:REVIEW") == 0)
   {
     lopqrDumpReviewQueue();
@@ -404,15 +443,6 @@ static void handleCommandLine(const char *line)
   else if (strcmp(line, "CLEAR:REVIEW") == 0)
   {
     lopqrClearReviewQueue();
-  }
-  else if (strcmp(line, "REBOOT") == 0)
-  {
-    sendLog("Rebooting...");
-    xSemaphoreTake(serialMutex, portMAX_DELAY);
-    Serial.flush();
-    xSemaphoreGive(serialMutex);
-    delay(50);
-    ESP.restart();
   }
   else
   {
@@ -538,6 +568,7 @@ static void qrScannerTask(void *pvParameters)
         lopqrOnQrDecoded((const char *)data->payload, (size_t)data->payload_len);
       }
     }
+    lopqrFinishFrame();
     int64_t t6 = esp_timer_get_time();
 
     profCamUs += (uint64_t)(t1 - t0);
@@ -586,7 +617,6 @@ void setup()
   flashChanCfg.speed_mode = LEDC_LOW_SPEED_MODE;
   flashChanCfg.channel = FLASH_LEDC_CHANNEL;
   flashChanCfg.timer_sel = FLASH_LEDC_TIMER;
-  flashChanCfg.intr_type = LEDC_INTR_DISABLE;
   flashChanCfg.gpio_num = FLASH_LED_GPIO;
   flashChanCfg.duty = 0;
   flashChanCfg.hpoint = 0;
@@ -596,7 +626,6 @@ void setup()
   statusChanCfg.speed_mode = LEDC_LOW_SPEED_MODE;
   statusChanCfg.channel = STATUS_LEDC_CHANNEL;
   statusChanCfg.timer_sel = FLASH_LEDC_TIMER;
-  statusChanCfg.intr_type = LEDC_INTR_DISABLE;
   statusChanCfg.gpio_num = STATUS_LED_GPIO;
   statusChanCfg.duty = 0;
   statusChanCfg.hpoint = 0;
@@ -627,7 +656,15 @@ void setup()
       delay(1000);
   }
 
-  lopqrInit(lopqrLogBridge, lopqrStatusBridge, triggerQrLedFlash, applyDeviceCameraCfg);
+  if (!lopqrInit(lopqrLogBridge, lopqrStatusBridge, triggerQrLedFlash, applyDeviceCameraCfg))
+  {
+    sendLog("Storage or queue initialization failed. Scanning disabled. Serial recovery active (type HELP).");
+    while (true)
+    {
+      pollSerialCommands();
+      vTaskDelay(pdMS_TO_TICKS(20));
+    }
+  }
   applyDeviceCameraCfg(lopqrGetFlashDuty(), lopqrGetVflip(), lopqrGetHmirror());
   lopqrStartTask();
   sendLog("LopQR Camera Ready (QVGA %dx%d) | Type HELP for commands", QR_WIDTH, QR_HEIGHT);

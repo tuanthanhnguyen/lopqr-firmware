@@ -15,7 +15,8 @@ enum LopqrLedState : uint8_t
   LOPQR_LED_CLOCK_WAIT,       // Provisioned, Wi-Fi connected, waiting for clock sync
   LOPQR_LED_OFFLINE,          // Provisioned, Wi-Fi disconnected
   LOPQR_LED_SETUP,            // Setup mode (unprovisioned or manual SETUP)
-  LOPQR_LED_TOKEN_INVALID     // Auth error (401 invalid_token) — waiting for room Setup QR
+  LOPQR_LED_TOKEN_INVALID,    // Auth error (401 invalid_token) — waiting for room Setup QR
+  LOPQR_LED_STORAGE_FAULT     // Storage mount or queue read failure — scanning disabled until recovered
 };
 
 /**
@@ -51,11 +52,14 @@ bool lopqrIsSetupMode();
 
 /**
  * Handle a decoded QR payload from Core 1.
- * In Setup Mode, validates the setup QR envelope and queues it for room/token verification (GET /session).
+ * In Setup Mode, validates the LQR1 quick-pairing QR and queues it for POST /claim.
  * In scanning mode, extracts/validates the MSSV and queues a room-bound attendance event for flash persistence
  * (server matches room + timestamp + MSSV against scheduled classes; no local session gating).
  */
 void lopqrOnQrDecoded(const char *rawText, size_t rawLen);
+
+// Called once after all decoded QRs in a valid frame, including empty frames.
+void lopqrFinishFrame();
 
 /**
  * Persist Wi-Fi credentials to NVS (never logged) and trigger reconnect.
@@ -68,14 +72,29 @@ void lopqrSetWifi(const char *ssid, const char *pass);
 void lopqrSetAllowedOrigin(const char *origin);
 
 /**
- * Clear provisioned room/token from NVS while keeping Wi-Fi credentials intact.
+ * Clear the token while retaining Wi-Fi and (when pending scans exist) the room identity.
  */
 void lopqrClearProvisioning();
 
 /**
+ * Permanently discard all pending scans in RAM and /queue.jsonl (operator escape hatch).
+ */
+bool lopqrClearPendingQueue();
+
+/**
+ * Format LittleFS storage after an explicit operator confirmation (recovery from storage fault).
+ */
+bool lopqrFormatStorage();
+
+/**
+ * Returns true if storage/queue initialization failed and scanning is halted.
+ */
+bool lopqrHasStorageFault();
+
+/**
  * Clear quarantined events in /review.jsonl and trigger a telemetry sync.
  */
-void lopqrClearReviewQueue();
+bool lopqrClearReviewQueue();
 
 /**
  * Print quarantined events in /review.jsonl to the serial diagnostic log.
